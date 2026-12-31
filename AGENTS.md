@@ -13,7 +13,7 @@ Cella 是使用 Go 与 MyGo 构建的本地优先、纯原生跨平台个人知�
 ## 工程红线
 
 - **依赖隔离**：`internal/core/*`、`internal/app` 与扩展的领域包严禁导入 MyGo GUI 层（`mygo`、`mygo/ui`）或 `internal/ui`（仅 `internal/ext/markdown/parser.go` 允许内部薄封装无 GUI 依赖的 `mygo/ui/markdown/parser`）；`internal/ui` 只做只读投影与输入到 `Command` 的翻译；`internal/ext/*` 之间禁止直接互引。
-- **GUI 与并发**：界面状态只在主线程读写；慢操作在后台执行，结果通过 `Window.Update` 回到主线程并核对 `VaultGen` / `DocID` / `Revision`，过期即丢弃。
+- **GUI 与并发**：界面状态只在主线程读写；慢操作在后台执行，结果通过 `Window.Update` 回到主线程。解析、索引与渲染等只读快照任务按 `VaultGen` / `DocID` / `Revision` 丢弃过期结果；同一文档的磁盘保存严格串行，成功回执按 `VaultGen` / `SessionID` 更新已落盘基准（不因内存版本前进丢弃），失败回执保留未保存态并释放队列。
 - **MyGo 生命周期**：视图与绘制回调可能多次重建，不得无条件触发副作用；不保存 `ui.Element` 或 `*ui.Context`，状态与 `ui.Handle` 持久保存在应用状态中，有状态控件使用稳定的 `c.Key`。
 
 ## 编码与验证

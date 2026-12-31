@@ -2,15 +2,15 @@
 
 本文定义 Cella 自研所见即所得 Markdown 编辑器的语法边界、文档与增量解析模型、`SourceMap` 与光标级局部 Reveal 机制、编辑语义、排印视觉规范、特色直接操纵交互及 MyGo 底层渲染对接方案。
 
-整体交互深度参考 [Winc](https://github.com/DEEIX-AI/Winc) 的可编辑预览模型，底层共享 `core/text` 统一文本内核（见 [docs/architecture.md](architecture.md)），视觉 Token 遵循 [docs/ui.md](ui.md)。文中快捷键以 macOS 符号表示，Windows 与 Linux 自动映射 `⌘ → Ctrl`、`⌥ → Alt`。改变编辑器数据模型、局部 Reveal 规则或渲染契约时，先更新本文，再修改实现。
+可编辑预览交互模型参考 [Winc](https://github.com/DEEIX-AI/Winc) 的设计思路，底层共享 `core/text` 统一文本内核（见 [docs/architecture.md](architecture.md)），视觉 Token 与基础阅读列几何遵循 [docs/ui.md](ui.md)。文中快捷键以 macOS 符号表示，Windows 与 Linux 自动映射 `⌘ → Ctrl`、`⌥ → Alt`。改变编辑器数据模型、局部 Reveal 规则或渲染契约时，先更新本文，再修改实现。
 
 ---
 
 ## 1. 设计目标与核心原则
 
-1. **纯 `.md` 源码是唯一真相源**：底层直接操作 `core/text.Buffer` 中的原始 UTF-8 Markdown 文本，不做「Markdown 转富文本 AST 再反序列化写回」的双向转换，杜绝空白、列表记号或链接格式的隐蔽改写。
-2. **所见即所得与源码模式零损耗切换**：两种视图绑定同一 `core/text.Buffer` 与撤销栈（`History`），按 `⌘/` 切换为 O(1) 视图投影切换，光标、选区与撤销历史完全连续。
-3. **输入零等待、绝不跳版**：光标所在段落或单元格的局部 Reveal 与回车/表格编辑逻辑直接基于当前原文同步计算，不等待后台解析；光标进入段落时整体保持比例字体与排版外观，只原地揭露触碰到的语法符号。
+1. **纯 `.md` 源码是唯一真相源**：底层直接操作 `core/text.Buffer` 中的原始 UTF-8 Markdown 文本，不做「Markdown 转富文本 AST 再反序列化写回」的双向转换，避免空白、列表记号或链接格式的隐蔽改写。
+2. **所见即所得与源码模式直接切换**：两种视图绑定同一 `core/text.Buffer` 与撤销栈（`History`），按 `⌘/` 在两者间直接切换视图投影，光标、选区与撤销历史保持连续。
+3. **输入不阻塞、段落外观稳定**：光标所在段落或单元格的局部 Reveal 与编辑逻辑直接基于当前原文同步计算，不阻塞等待后台解析；光标进入段落时维持原有比例字体、字号与行高排版，仅原地显现触碰到的语法符号。
 4. **领域内核与 GUI 渲染分离**：解析、`SourceMap`、增量更新、`Reveal`、编辑事务生成与块级缓存键全部位于无 GUI 依赖的领域包 `internal/ext/markdown`（仅在 `parser.go` 内薄封装纯标准库的 `mygo/ui/markdown/parser`）；视图层 `internal/ext/markdown/view` 负责 `ui.TextLayout` 排版缓存、`ui.Painter` 绘制与 `ui.TextInputClient` 输入桥接。
 
 ---
@@ -37,14 +37,18 @@
 
 ### 3.1 语法扫描封装与文档快照
 
-底层 CommonMark 与 GFM 语法扫描直接复用已随 `mygo` 引入、仅依赖 Go 标准库（无 GUI 耦合）且原生支持增量编辑的 `mygo/ui/markdown/parser`，隔离在 `internal/ext/markdown` 的薄适配文件之后（不向外暴露其内部类型），零新增外部依赖。外层以纯 Go 补齐两项知识库语法：文首 YAML Frontmatter 剥离（仅文档起始 `---` 块按元数据解析，正文中的 `---` 仍为分隔线）与行内 `Inline.Text` 上的 `[[双链]]` / `![[嵌入]]` 切分，统一产出不可变 `Document` 快照：
+底层 CommonMark 与 GFM 语法扫描直接复用已随 `mygo` 引入、仅依赖 Go 标准库（无 GUI 耦合）且原生支持增量编辑的 `mygo/ui/markdown/parser`，隔离在 `internal/ext/markdown` 的薄适配文件之后（不向外暴露其内部类型），零新增外部依赖。外层以纯 Go 补齐两项知识库语法：
+- **文首 YAML Frontmatter 剥离**：仅当文档字节 `0` 起出现 `---` 且存在成对闭合分隔行（`---` 或 `...`）并构成合法头部块时按 Frontmatter 剥离；其余正文整体交由 CommonMark 解析器按标准上下文处理（同时正确识别正文中的分隔线与 Setext 二级标题）。
+- **基于原文切片的双链切分**：不在已经过转义解码或拆分的 `Inline.Text` 上匹配双链，而是在构建 `Inline` 时直接扫描对应原文切片 `src[inl.Start:inl.End]` 识别未转义的 `[[...]]` 与 `![[...]]`（同时跳过 `Code`、`HTML`、`Link`、`Image`、`Math` 内部），确保转义符（如 `\[[foo]]`）生效且每个双链片段拥有精确的原文字节偏移。
+
+统一产出不可变 `Document` 快照：
 
 ```go
 type Document struct {
     Revision    uint64       // 对应的 core/text 快照版本
     Len         int          // 原文总字节数
     Blocks      []Block      // 顶层块（含可选 Frontmatter 与正文各块）
-    BlockRevs   []uint32     // 顶层块递增修订号或内容哈希（驱动排版缓存复用）
+    BlockHashes []uint64     // 每个顶层块原文切片与结构元数据的内容哈希（初始可用 FNV-1a）
     Ranges      []ByteRange  // 每个顶层块在原文中的 [Start, End) 字节范围
     Lines       []int        // 每个顶层块的起始 0-based 行号
     Leaves      []LeafRange  // 按起点有序且互不重叠的叶子块（Prose / Table / Code / Math / HTML / Rule / Frontmatter）
@@ -55,19 +59,17 @@ type Document struct {
 - **嵌套深度护栏**：引用、列表与折叠块限制最大嵌套层数（`100` 层），超出上限后扁平落入外层容器，避免极端构造文本触发栈溢出。
 - **空白行保留**：块间多出的连续空行作为轻量空行槽位保留在文档模型中，保证用户点击空白处即可落光标与直接中文输入。
 
-### 3.2 增量解析策略（复用解析器原生增量能力）
+### 3.2 增量解析策略
 
-不同于 Winc 因 `pulldown-cmark` 无状态而须手写空行窗口重解析，`mygo/ui/markdown/parser` 原生内置了支持引用定义追踪的增量方法 `Document.Edit(from, to, text)`：
+`mygo/ui/markdown/parser` 原生内置了支持引用定义追踪的增量方法 `Document.Edit(from, to, text)`：
 
-1. **正文增量更新**：当 `core/text.Transaction` 未触及文首 Frontmatter 区域时，将改动区间平移扣除 Frontmatter 长度后直接调用底层 `parser.Document.Edit`，底层自动仅重解析受影响块并保留未变化块的 `Block.Revision()`，未变化块直接命中排版缓存。
+1. **正文增量更新**：当 `core/text.Transaction` 未触及文首 Frontmatter 区域时，将改动区间平移扣除 Frontmatter 长度后直接调用底层 `parser.Document.Edit` 避免全量重解析；同时由 `internal/ext/markdown` 对受影响顶层块的原文切片重新计算 `BlockHashes`（不依赖底层 `Block.Revision()` 单独判断容器子树变化），未变化块复用排版缓存。
 2. **Frontmatter 变动**：当改动涉及文档头部 `---` 元数据区时，重新切分头部并刷新文档快照。
-3. **后台与主线程分工**：小型文档或单块改动可微秒级完成；超长文档的全量重解析在后台 goroutine 执行，结果经 `Window.Update` 核对 `Revision` 后提交，过期结果丢弃。
+3. **主线程与后台分工**：常规单次编辑的局部增量解析在主线程同步完成；仅超大文档的冷打开或大范围粘贴重解析交给后台 goroutine 执行，结果经 `Window.Update` 核对 `Revision` 后提交，过期结果丢弃。
 
 ---
 
 ## 4. `SourceMap` 与光标级局部 Reveal 状态机
-
-这是 Cella 所见即所得手感的灵魂，参考 Winc 的 `SourceMap` 与 `reveal.rs` 模型：
 
 ### 4.1 字符级双向 `SourceMap`
 
@@ -81,23 +83,23 @@ type Anchor struct {
 }
 ```
 
-- **命中测试（点选与拖拽选区）**：MyGo `TextLayout.PositionAt(pt)` 返回可见文本的 UTF-16 偏移 → 换算为可见 UTF-8 偏移 → 查 `SourceMap` 得到精确原文偏移，更新 `core/text` 选区。
-- **光标绘制（渲染回显）**：由原文偏移查 `SourceMap` 得到可见偏移 → 交 `TextLayout.CaretAt` / `SelectionRects` 直接绘出精确光标与选区矩形。
+- **命中测试与视觉方向保留（`Affinity`）**：MyGo `TextLayout.PositionAt(pt)` 返回 `ui.TextCaretPosition{Index, Affinity}`（区分软换行行尾与下一行行首的同一逻辑偏移）。编辑器将 `Index` 换算为可见 UTF-8 偏移并查 `SourceMap` 得到精确原文偏移，同时在光标状态中保留 `Affinity`（`TextDownstream` / `TextUpstream`）。
+- **光标与选区回显**：由原文偏移查 `SourceMap` 得到可见 UTF-16 偏移后，光标绘制将 `ui.TextCaretPosition{Index, Affinity}` 传入 `TextLayout.CaretAt`（避免软换行边界光标跳行错位）；选区高亮则将归一化逻辑范围 `...ui.TextInputRange` 传入 `TextLayout.SelectionRects`（`SelectionRects` 不接收 `Affinity`）。
 
 ### 4.2 活动块即时 Reveal 规则
 
 当光标（或主选区活动端）位于某个正文叶子块（段落或标题）内时：
 
-1. **同步解析，不等待后台**：直接读取 `core/text.Buffer` 当前叶子块原文（带 `LinkDefs`），结合光标相对偏移与当前 IME 组字文本（`Preedit`），在主线程同步生成单块 Reveal 渲染结构（单段文本仅数十至数百字节，耗时微秒级）。
-2. **整段外观零跳版**：段落和标题继续沿用自身字号、字重与行高，绝不整段退化成等宽源码。
+1. **同步解析，不阻塞等待后台**：直接读取 `core/text.Buffer` 当前叶子块原文（带 `LinkDefs`），结合光标相对偏移与当前 IME 组字文本（`Preedit`），在主线程同步生成单块 Reveal 渲染结构（重排开销仅与当前段落长度成正比）。
+2. **保持段落排版外观稳定**：段落和标题继续沿用自身字号、字重与行高，不整段退化成等宽源码。
 3. **仅揭露触碰元素**：
    - 解析该段时记录每个行内语法元素（粗体 `**...**`、斜体 `*...*`、删除线 `~~...~~`、行内代码 `` `...` ``、链接 `[text](url)`、图片 `![alt](src)`、Wiki 双链 `[[...]]`）及块首标记（`# `、`> `）的原文范围；
-   - 仅当光标或选区与某元素范围相交（含首尾边界）时，将该元素的原始语法符号以 `text_dim` 淡色原地插入可见流，并写入精确 `SourceMap`；
+   - 仅当光标或选区与某元素范围相交（含首尾边界）时，将该元素的原始语法符号以 `text_muted`（满足 WCAG AA 可读对比度）原地插入可见流，并写入精确 `SourceMap`；
    - 未被光标触碰的同行其余元素继续以纯净渲染态展示。
 4. **块级特殊态**：
    - **代码块**：非编辑态隐藏围栏行（` ```lang ` 与闭合 ` ``` `），光标移入代码块时平滑呈现首尾围栏行以便修改语言标识与代码；
-   - **数学公式块与 HTML 块**：对齐 Winc 的 `raw_with_preview`，光标移入时上方原地展开精简的等宽源码编辑框，下方紧贴同步显示该块的实时渲染结果，光标移出后收起源码框只留渲染态；
-   - **分隔线**：光标落在分隔线所在行时原地以 `text_dim` 显现 `---`；
+   - **HTML 块与未来可渲染块（`raw_with_preview`）**：光标移入 HTML 块（以及后续阶段接入原生排版后的数学公式块、Mermaid 图块）时，上方原地展开等宽源码编辑框，下方紧贴同步显示实时渲染结果，光标移出后收起源码框只留渲染态；**阶段 1 中数学公式块暂不启用下方公式渲染预览，仅以等宽卡片原地编辑源码**；
+   - **分隔线**：光标落在分隔线所在行时原地以 `text_muted` 显现 `---`；
    - **引用与列表前缀**：当某行剥离 `>` 或列表标记后无剩余字符时，逐字显示原文保证光标始终有合法落点。
 5. **IME 组字内联嵌入**：输入法未上屏的 `Preedit` 字符串直接插在光标所在可见位置并附细下划线样式，其 `SourceMap` 均指向当前光标原文偏移，上屏后通过 `core/text.Transaction` 原子提交。
 
@@ -105,7 +107,7 @@ type Anchor struct {
 
 ## 5. 编辑交互语义
 
-所有结构化按键行为（参考 Winc `enter.rs` 与 `cells.rs`）均直接读取当前原文行及其上方有限窗口（最多回溯 `200` 行），不依赖后台解析结果，并统一编译为 `core/text.Transaction` 写入撤销栈：
+结构化按键行为的块上下文判定规则：**常规单次编辑已在主线程同步经 `parser.Document.Edit` 更新 `Document.Leaves`，按键直接依据最新 `Document.Leaves` 判定当前光标处于正文、代码块、表格、引用还是列表**；若处于超大文档后台全量解析尚未返回的短暂窗口，**直接降级为普通纯文本换行与退格，不做猜测性的列表、引用或围栏自动补全**，避免误判复杂嵌套语法。确认块类型后再直接读取当前原文行与局部前缀计算编辑动作，统一编译为 `core/text.Transaction` 写入撤销栈：
 
 ### 5.1 正文、列表、引用与代码块按键
 
@@ -137,21 +139,20 @@ type Anchor struct {
 
 本节定义 Markdown 专属的视觉排印与交互细节，色板 Token 全部取自 [docs/ui.md](ui.md)。
 
-### 6.1 阅读列与排印阶梯
+### 6.1 Markdown 专属排印阶梯
 
-- **阅读列几何**：内容居中排布，最大宽度默认 `720 DIP`（设置中可选紧凑 `640` / 标准 `720` / 宽栏 `860` / 铺满）；窄窗口保留左右至少 `32 DIP` 内边距，顶部留白 `28 DIP`；底部保留约 `45%` 视口高度的过度滚动空间，保证持续打字至文末时视线保持在屏幕中段。
-- **字号与行高**：
+阅读列宽度、页边距、底部过度滚动，以及正文基准（`16 DIP / 1.75`，整像素行高 `28 DIP`）与等宽基准（`14 DIP / 1.5`，整像素行高 `21 DIP`）统一沿用 [docs/ui.md](ui.md) 第 4 节。以下仅约定 Markdown 专属的段落间距与六级标题阶梯：
 
 | 元素 | 默认字号（DIP） | 字重 | 行高比例 | 间距与装饰细则 |
 | --- | --- | --- | --- | --- |
-| 正文段落 | `16` | Regular | `1.75` | 整像素行高 `28 DIP`，段间距 `12 DIP` |
+| 正文段落 | 沿用正文基准 | Regular | 沿用基准 | 段间距 `12 DIP` |
 | H1 | `26` | Semibold | `1.35` | 段前 `28`、段后 `12`，默认下方绘 `1 DIP` 细横线（`border`，间距约 `8 DIP`） |
 | H2 | `22` | Semibold | `1.4` | 段前 `24`、段后 `10`，默认下方绘 `1 DIP` 细横线（`border`，间距约 `6 DIP`） |
 | H3 | `18` | Semibold | `1.45` | 段前 `20`、段后 `8` |
 | H4 | `16` | Semibold | `1.55` | 段前 `16`、段后 `6`，与正文同字号、以字重区分 |
 | H5 | `16` | Medium | `1.55` | 段前 `14`、段后 `6`，与 H4 以字重区分 |
 | H6 | `16` | Medium | `1.55` | 段前 `14`、段后 `6`，使用 `text_muted` 区分层级 |
-| 代码块与源码 | `14` | Regular | `1.5` | 整像素行高 `21 DIP`；行内代码 `14 DIP`（正文的 `0.875` 倍） |
+| 代码块与行内代码 | 沿用等宽基准 | Regular | 沿用基准 | 行内代码字号同为 `14 DIP`（正文的 `0.875` 倍） |
 
 *(H1 / H2 底横线默认开启，后续可视需要提供外观设置项关闭。)*
 
@@ -182,15 +183,28 @@ type Anchor struct {
 ### 7.1 块级排版缓存、原生 `ui.Span` 能力与视口虚拟化
 
 - **充分利用 `ui.Span` 原生特性**：行内代码圆角胶囊与 `<kbd>` 直接使用 `Span.Background`、`Radius`、`PaddingX / PaddingY`（原生支持跨行折行圆角）；未解析双链使用 `DottedUnderline` + `DecorationColor`；任务完成项与删除线使用 `Strikethrough`；IME 组字下划线使用 `Underline`；行内图片与脚注上标使用 `ObjectWidth / ObjectHeight / ObjectDescent` 与 `BaselineShift`，避免在 `Painter` 层重复手画行内装饰框。
-- **未改动块零重排**：每个顶层块按缓存键 `(BlockRev, LayoutWidth, ThemeGen, FontGen)` 缓存排版产物 `LaidBlock`（包含预整形的 `ui.TextLayout`、块级底色/线条绘制项、图片槽位、块高度与标题锚点）。编辑某一段时，仅活动块及底层修订号变化的块重新调用 `ui.ShapeRichText`。
+- **会话作用域缓存与完整失效因子**：排版缓存**按文档会话独立维护**（避免不同文档的相同原文块错误共享相对路径资源与双链解析结果）。每个非活动顶层块按缓存键 `(BlockHash, LayoutWidth, ThemeGen, FontGen, AssetGen, ResolveGen)` 缓存排版产物 `LaidBlock`（包含预整形的 `ui.TextLayout`、块级底色/线条绘制项、图片槽位、块高度与标题锚点）：
+  - `BlockHash`：顶层块原文切片与结构元数据的内容哈希；
+  - `AssetGen`：该块关联的图片解码完成或尺寸变化时递增；
+  - `ResolveGen`：当本文档的引用式链接定义（`LinkDefs`）变化、Vault 内双链目标被新建/删除/重命名，或当前文档被跨目录移动导致相对资源解析变化时递增（仅失效包含链接、双链或资源的块）；
+  - **活动块（含光标局部 Reveal 与 IME 组字态）绕过静态缓存直接同步重排**。
 - **视口裁剪**：维护顶层块累计高度前缀和，每帧按当前滚动区域二分定位可见块（外加视口上下少量缓冲），只向 `ui.Painter` 提交可见项，保证长文档滚动流畅。
 - **中文折行**：行内换行直接依托 `ui.TextLayout`（底层遵循 UAX #14 标准断行与中文标点避头尾规则），不在应用层重复编写断行器。
 
 ### 7.2 中文 IME 完整闭环（`ui.TextInputClient`）
 
-- 编辑视图实现 `ui.TextInputClient` 并通过 `HandleTextInput` 接入三端原生输入法服务。
-- **对数级 UTF-16 坐标换算**：`core/text` 内部统一使用 UTF-8 字节偏移，同时在行索引中随行维护每行的 `utf16Len`（每行仅占 4 字节，万行仅约 40 KB）。在 `TextInputClient` 边界（`TextForRange`、`Selection`、`MarkedRange`、`ReplaceText`、`SetMarkedText`、`BoundsForRange`、`IndexForPoint`）通过行前缀和二分查找加单行扫描完成 UTF-8 ↔ UTF-16 换算，既完整支持跨块选区与系统词典取词，又避免每次击键产生线性全文扫描。
-- **精准候选框定位**：`BoundsForRange` 经活动块的 `SourceMap` 与 `ui.TextLayout.CaretAt` 返回元素相对矩形，确保 macOS、Windows 与 Linux 中文拼音候选框紧贴光标与组字下划线。
+编辑视图实现 `ui.TextInputClient` 并通过 `HandleTextInput` 接入三端原生输入法服务：
+
+- **包含组字的逻辑文档模型**：当存在未上屏的组字字符串 `compose` 时，面向系统 IME 暴露的逻辑文档统一定义为 **「替换选区前正文 + `compose` + 替换选区后正文」**（无选区时自然退化为光标处插入，确保系统查询不会同时返回被替换的原选区与组字内容）。`compose` 在正式上屏前不写入 `Buffer` 与撤销栈，同时维护组字内部选区 `composeSelected`（支持拼音选词与音节光标移动）。
+- **组字期间自动保存与选区撤销语义**：
+  - **暂停自动保存**：只要处于组字态（`compose != ""` 或存在未决替换选区），暂停该文档的自动保存调度，直至 `ReplaceText`、`UnmarkText` 或组字取消结束，绝不落盘尚未完成的组字中间状态；
+  - **替换选区与取消回滚**：若组字开始时存在非空选区，暂存被替换的原始选区内容而不立刻写入独立撤销步；若用户最终上屏，将「删除原选区 + 插入最终文本」合并为**单个 `core/text.Transaction` 撤销单元**；若用户按 `Esc` 取消全部组字（`compose` 清空），原样恢复初始选区与正文，不留下多余撤销记录。
+- **协议回调语义**：
+  - `SetMarkedText(replaceRange, text, selectedRange)`：更新虚拟 `compose` 文本及组字内选区 `composeSelected`，并立即驱动活动块 Reveal 重排显示带下划线的组字内容；
+  - `ReplaceText(replaceRange, text)`：清除 `compose` 标记，将暂存替换与最终上屏文本合并为一次 `core/text.Transaction` 原子提交入 `Buffer` 并恢复自动保存调度；
+  - `UnmarkText()`：在焦点切换或系统结束组字时，将当前尚未提交的 `compose` 文本合并提交入 `Buffer`，清空标记状态并恢复自动保存调度。
+- **UTF-16 坐标换算**：`core/text` 内部统一使用 UTF-8 字节偏移，并在行索引中维护行级 UTF-16 长度前缀缓存。在 `TextInputClient` 边界（`TextForRange`、`Selection`、`MarkedRange`、`BoundsForRange`、`IndexForPoint`）结合 `compose` 虚拟段与行前缀和二分查找加单行扫描完成 UTF-8 ↔ UTF-16 换算，复杂度为 `O(log L + 行内扫描长度)`（`L` 为总行数），既完整支持跨块选区与系统词典取词，又避免每次击键全文扫描。
+- **精准候选框定位**：`BoundsForRange` 经活动块的 `SourceMap` 与 `ui.TextLayout.CaretAt`（带 `Affinity`）返回元素相对矩形，确保 macOS、Windows 与 Linux 中文拼音候选框紧贴光标与组字下划线。
 
 ### 7.3 图片异步解码与内存预算
 
