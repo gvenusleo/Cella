@@ -1,0 +1,15 @@
+{
+  "name": "Cella",
+  "identifier": "xin.liuyu.cella",
+  "version": "0.0.1",
+  "main": "./cmd/cella",
+  "out": "build",
+  "linux": { "webview": false },
+  "macos": {
+    "signingIdentity": "FA69ED0C1AE020718C546994B3AB48450341180F",
+    "infoPlist": {
+      "CFBundleDevelopmentRegion": "zh-Hans",
+      "CFBundleLocalizations": ["zh-Hans"]
+    }
+  }
+}
