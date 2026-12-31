@@ -7,10 +7,12 @@ Cella 是使用 Go 与 MyGo 构建的本地优先、纯原生跨平台个人知�
 改动架构边界、数据契约、编辑器模型、扩展接口或 UI 规范前，先更新对应设计文档再修改实现：
 
 - 顶层架构、分层依赖、Vault 数据契约、工作区与扩展机制见 [docs/architecture.md](docs/architecture.md)。
+- UI/UX 空间布局、主题 Token、基础排印与扩展视觉准入见 [docs/ui.md](docs/ui.md)。
+- 自研 Markdown 编辑器内核、局部 Reveal 与排印交互见 [docs/markdown-editor.md](docs/markdown-editor.md)。
 
 ## 工程红线
 
-- **依赖隔离**：`internal/core/*`、`internal/app` 与扩展的纯领域包严禁导入 `mygo` 或 `internal/ui`；`internal/ui` 只做只读投影与输入到 `Command` 的翻译；`internal/ext/*` 之间禁止直接互引。
+- **依赖隔离**：`internal/core/*`、`internal/app` 与扩展的领域包严禁导入 MyGo GUI 层（`mygo`、`mygo/ui`）或 `internal/ui`（仅 `internal/ext/markdown/parser.go` 允许内部薄封装无 GUI 依赖的 `mygo/ui/markdown/parser`）；`internal/ui` 只做只读投影与输入到 `Command` 的翻译；`internal/ext/*` 之间禁止直接互引。
 - **GUI 与并发**：界面状态只在主线程读写；慢操作在后台执行，结果通过 `Window.Update` 回到主线程并核对 `VaultGen` / `DocID` / `Revision`，过期即丢弃。
 - **MyGo 生命周期**：视图与绘制回调可能多次重建，不得无条件触发副作用；不保存 `ui.Element` 或 `*ui.Context`，状态与 `ui.Handle` 持久保存在应用状态中，有状态控件使用稳定的 `c.Key`。
 
