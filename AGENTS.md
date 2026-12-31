@@ -4,11 +4,12 @@ Cella 是使用 Go 与 MyGo 构建的本地优先、纯原生跨平台个人知�
 
 ## 权威设计文档
 
-改动架构边界、数据契约、编辑器模型、扩展接口或 UI 规范前，先更新对应设计文档再修改实现：
+改动架构边界、数据契约、编辑器模型、扩展接口或 UI 规范前，先更新对应设计文档再修改实现；全部文档统一索引见 [docs/README.md](docs/README.md)：
 
 - 顶层架构、分层依赖、Vault 数据契约、工作区与扩展机制见 [docs/architecture.md](docs/architecture.md)。
 - UI/UX 空间布局、主题 Token、基础排印与扩展视觉准入见 [docs/ui.md](docs/ui.md)。
-- 自研 Markdown 编辑器内核、局部 Reveal 与排印交互见 [docs/markdown-editor.md](docs/markdown-editor.md)。
+- 自研 Markdown 编辑器内核、局部 Reveal 与排印交互见 [docs/modules/01-markdown-editor.md](docs/modules/01-markdown-editor.md)。
+- 分阶段开发计划与验收门禁见 [docs/roadmap.md](docs/roadmap.md)。
 
 ## 工程红线
 

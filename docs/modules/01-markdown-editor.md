@@ -2,7 +2,7 @@
 
 本文定义 Cella 自研所见即所得 Markdown 编辑器的语法边界、文档与增量解析模型、`SourceMap` 与光标级局部 Reveal 机制、编辑语义、排印视觉规范、特色直接操纵交互及 MyGo 底层渲染对接方案。
 
-可编辑预览交互模型参考 [Winc](https://github.com/DEEIX-AI/Winc) 的设计思路，底层共享 `core/text` 统一文本内核（见 [docs/architecture.md](architecture.md)），视觉 Token 与基础阅读列几何遵循 [docs/ui.md](ui.md)。文中快捷键以 macOS 符号表示，Windows 与 Linux 自动映射 `⌘ → Ctrl`、`⌥ → Alt`。改变编辑器数据模型、局部 Reveal 规则或渲染契约时，先更新本文，再修改实现。
+可编辑预览交互模型参考 [Winc](https://github.com/DEEIX-AI/Winc) 的设计思路，底层共享 `core/text` 统一文本内核（见 [docs/architecture.md](../architecture.md)），视觉 Token 与基础阅读列几何遵循 [docs/ui.md](../ui.md)。文中快捷键以 macOS 符号表示，Windows 与 Linux 自动映射 `⌘ → Ctrl`、`⌥ → Alt`。改变编辑器数据模型、局部 Reveal 规则或渲染契约时，先更新本文，再修改实现。
 
 ---
 
@@ -137,11 +137,11 @@ type Anchor struct {
 
 ## 6. 排印细则与特色直接操纵交互
 
-本节定义 Markdown 专属的视觉排印与交互细节，色板 Token 全部取自 [docs/ui.md](ui.md)。
+本节定义 Markdown 专属的视觉排印与交互细节，色板 Token 全部取自 [docs/ui.md](../ui.md)。
 
 ### 6.1 Markdown 专属排印阶梯
 
-阅读列宽度、页边距、底部过度滚动，以及正文基准（`16 DIP / 1.75`，整像素行高 `28 DIP`）与等宽基准（`14 DIP / 1.5`，整像素行高 `21 DIP`）统一沿用 [docs/ui.md](ui.md) 第 4 节。以下仅约定 Markdown 专属的段落间距与六级标题阶梯：
+阅读列宽度、页边距、底部过度滚动，以及正文基准（`16 DIP / 1.75`，整像素行高 `28 DIP`）与等宽基准（`14 DIP / 1.5`，整像素行高 `21 DIP`）统一沿用 [docs/ui.md](../ui.md) 第 4 节。以下仅约定 Markdown 专属的段落间距与六级标题阶梯：
 
 | 元素 | 默认字号（DIP） | 字重 | 行高比例 | 间距与装饰细则 |
 | --- | --- | --- | --- | --- |

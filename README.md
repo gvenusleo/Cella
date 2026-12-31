@@ -12,9 +12,12 @@
 
 ## 设计文档
 
+完整文档目录与索引见 [docs/README.md](docs/README.md)：
+
 - [顶层架构与扩展机制](docs/architecture.md)
 - [UI/UX 与视觉排版规范](docs/ui.md)
-- [自研 Markdown 编辑器设计](docs/markdown-editor.md)
+- [自研 Markdown 编辑器设计](docs/modules/01-markdown-editor.md)
+- [开发计划与演进路线](docs/roadmap.md)
 
 ## 开发
 
