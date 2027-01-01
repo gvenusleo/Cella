@@ -412,6 +412,70 @@ func TestStandaloneSettingsWindowSearchResetAndThemes(t *testing.T) {
 		t.Fatalf("reset theme = %q, want system", ctrl.Config().Appearance.Theme)
 	}
 
+	// 验证自定义置顶搜索字体下拉：点击打开弹层、置顶搜索两段 Esc 不误关设置窗、Tab/⌘F 防叠加、键盘选择与缺失字体保护。
+	// 先预置一个本机不存在的跨设备同步字体，验证触发器原样保留且下拉标出「未安装」。
+	missingFont := "CellaMissingSyncedFont"
+	ctrl.Dispatch(app.SetFontsCmd{MonoFont: &missingFont})
+	tt.Frame()
+	if err := tt.Click("等宽代码字体"); err != nil {
+		t.Fatalf("click mono font select trigger failed: %v", err)
+	}
+	// 等待后台系统字体枚举完成回传。
+	deadline := time.Now().Add(3 * time.Second)
+	for !tt.HasText("未安装") && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+		tt.Frame()
+	}
+	if !tt.HasText("未安装") {
+		t.Fatalf("expected uninstalled synced font badge in font dropdown, texts=%q", tt.Texts())
+	}
+	// 菜单置顶搜索输入并验证两段 Esc：第一次清词不关弹层，第二次关弹层不关设置窗。
+	tt.Type("missing")
+	tt.Frame()
+	tt.Key(0, myui.KeyEscape)
+	tt.Frame()
+	if _, open := tt.Find("等宽代码字体搜索"); !open {
+		t.Fatal("first Esc should clear font search query while keeping dropdown open")
+	}
+	tt.Key(0, myui.KeyEscape)
+	tt.Frame()
+	if _, open := tt.Find("等宽代码字体搜索"); open {
+		t.Fatal("second Esc should close font dropdown")
+	}
+	if closed {
+		t.Fatal("closing font dropdown via Esc must not close settings window")
+	}
+	// Tab 与 ⌘F 必须关闭已打开的字体下拉，避免叠加多个弹层或留下孤立浮层。
+	if err := tt.Click("等宽代码字体"); err != nil {
+		t.Fatalf("reopen mono font dropdown for Tab check failed: %v", err)
+	}
+	tt.Key(0, myui.KeyTab)
+	tt.Frame()
+	if _, open := tt.Find("等宽代码字体搜索"); open {
+		t.Fatal("Tab inside font dropdown should close it")
+	}
+	if err := tt.Click("等宽代码字体"); err != nil {
+		t.Fatalf("reopen mono font dropdown for Cmd+F check failed: %v", err)
+	}
+	tt.Key(myui.Cmd, myui.KeyF)
+	tt.Frame()
+	if _, open := tt.Find("等宽代码字体搜索"); open {
+		t.Fatal("Cmd+F in settings window should dismiss open font dropdown")
+	}
+	// 再次打开并用方向键切换后回车选中「系统等宽」默认项恢复。
+	if err := tt.Click("等宽代码字体"); err != nil {
+		t.Fatalf("reopen mono font dropdown failed: %v", err)
+	}
+	tt.Key(0, myui.KeyUp)
+	tt.Key(0, myui.KeyEnter)
+	tt.Frame()
+	if got := ctrl.Config().Appearance.MonoFont; got != "" {
+		t.Fatalf("selecting default mono font via Up+Enter got %q, want empty", got)
+	}
+	if _, open := tt.Find("等宽代码字体搜索"); open {
+		t.Fatal("selecting option should close font dropdown")
+	}
+
 	// 全局「搜索设置」跨分类实时命中编辑与附件项，按 Esc 先清空搜索再关闭窗口。
 	proj.SettingsQuery.Set("阅读列")
 	tt.Frame()
@@ -461,9 +525,25 @@ func TestStandaloneSettingsWindowSearchResetAndThemes(t *testing.T) {
 		t.Fatalf("opened ack URLs = %v, want %v", got, wantURLs)
 	}
 
-	// 最小设置窗口 640 × 420 下分别核验 macOS 左侧与 Windows/Linux 右侧系统按钮避让，⌘W 关闭独立设置窗口。
+	// 最小设置窗口 640 × 420 下验证搜索结果中的字体下拉自适应收缩、末行不被裁切出视口，
+	// 以及 macOS 左侧与 Windows/Linux 右侧系统按钮避让，最后 ⌘W 关闭独立设置窗口。
 	tt.Resize(float32(theme.SettingsMinW), float32(theme.SettingsMinH))
 	tt.SetTitleBar(myui.TitleBar{Right: 138, Height: theme.SettingsHeaderH})
+	proj.SettingsQuery.Set("字体")
+	tt.Frame()
+	if err := tt.Click("等宽代码字体"); err != nil {
+		t.Fatalf("click mono font dropdown at min window failed: %v", err)
+	}
+	listBox, ok := tt.Find("等宽代码字体选项列表")
+	if !ok {
+		t.Fatal("mono font option list missing at min window")
+	}
+	if listBox.Y+listBox.H > float32(theme.SettingsMinH) || listBox.H >= 250 {
+		t.Fatalf("font option list should shrink inside clamped 420 DIP window: box=%+v", listBox)
+	}
+	tt.Key(0, myui.KeyEscape)
+	tt.Frame()
+	proj.SettingsQuery.Set("")
 	tt.Frame()
 	if scBox, ok := tt.Find("搜索快捷键"); ok {
 		if scBox.X+scBox.W > float32(theme.SettingsMinW)-138 {
@@ -678,7 +758,7 @@ func TestKubaiIconsStaticAndHoverMotion(t *testing.T) {
 		theme.IconChevronRight, theme.IconChevronDown, theme.IconAlertTriangle, theme.IconSave,
 		theme.IconVault, theme.IconPalette, theme.IconSliders, theme.IconBlocks,
 		theme.IconKeyboard, theme.IconInfo, theme.IconRotateCcw, theme.IconEdit,
-		theme.IconArrowUpRight, theme.IconMore, theme.IconChevronsUpDown, theme.IconCheck,
+		theme.IconArrowUpRight, theme.IconMore, theme.IconChevronsUpDown,
 	}
 	for _, ic := range icons {
 		svg := ic.StaticSVG()

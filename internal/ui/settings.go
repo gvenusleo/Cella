@@ -83,7 +83,7 @@ type settingEntry struct {
 	control    func(*Projection)
 }
 
-func settingEntries() []settingEntry {
+func settingEntries(dismissPopups ui.Reader[uint64]) []settingEntry {
 	return []settingEntry{
 		{
 			id:       "general.vault",
@@ -170,17 +170,17 @@ func settingEntries() []settingEntry {
 			category: "appearance",
 			section:  "字体",
 			title:    "界面字体",
-			desc:     "留空时默认跟随系统无衬线字体（macOS 苹方 / SF Pro）",
+			desc:     "默认跟随系统无衬线字体（macOS 苹方 / SF Pro）",
 			keywords: "font ui typography 界面 字体",
 			isModified: func(proj *Projection) bool {
-				return proj.UIFont.Get() != ""
+				return strings.TrimSpace(proj.UIFont.Get()) != ""
 			},
 			reset: func(proj *Projection) {
 				empty := ""
 				proj.Ctrl.Dispatch(app.SetFontsCmd{UIFont: &empty})
 			},
 			control: func(proj *Projection) {
-				renderFontSettingInput(proj.UIFont, "系统默认", "界面字体", func(v string) {
+				renderFontSelect(proj.UIFont, "系统默认", "界面字体", false, dismissPopups, func(v string) {
 					proj.Ctrl.Dispatch(app.SetFontsCmd{UIFont: &v})
 				})
 			},
@@ -190,17 +190,17 @@ func settingEntries() []settingEntry {
 			category: "appearance",
 			section:  "字体",
 			title:    "正文阅读字体",
-			desc:     "用于笔记正文与长文阅读，留空时跟随界面字体",
+			desc:     "用于笔记正文与长文阅读，默认跟随界面字体",
 			keywords: "font prose reading serif 正文 阅读 字体",
 			isModified: func(proj *Projection) bool {
-				return proj.ProseFont.Get() != ""
+				return strings.TrimSpace(proj.ProseFont.Get()) != ""
 			},
 			reset: func(proj *Projection) {
 				empty := ""
 				proj.Ctrl.Dispatch(app.SetFontsCmd{ProseFont: &empty})
 			},
 			control: func(proj *Projection) {
-				renderFontSettingInput(proj.ProseFont, "跟随界面字体", "正文阅读字体", func(v string) {
+				renderFontSelect(proj.ProseFont, "跟随界面字体", "正文阅读字体", false, dismissPopups, func(v string) {
 					proj.Ctrl.Dispatch(app.SetFontsCmd{ProseFont: &v})
 				})
 			},
@@ -210,17 +210,17 @@ func settingEntries() []settingEntry {
 			category: "appearance",
 			section:  "字体",
 			title:    "等宽代码字体",
-			desc:     "用于代码块与纯源码视图，留空时跟随系统等宽字体",
+			desc:     "用于代码块与纯源码视图，默认跟随系统等宽字体",
 			keywords: "font mono code 等宽 代码 字体",
 			isModified: func(proj *Projection) bool {
-				return proj.MonoFont.Get() != ""
+				return strings.TrimSpace(proj.MonoFont.Get()) != ""
 			},
 			reset: func(proj *Projection) {
 				empty := ""
 				proj.Ctrl.Dispatch(app.SetFontsCmd{MonoFont: &empty})
 			},
 			control: func(proj *Projection) {
-				renderFontSettingInput(proj.MonoFont, "系统等宽", "等宽代码字体", func(v string) {
+				renderFontSelect(proj.MonoFont, "系统等宽", "等宽代码字体", true, dismissPopups, func(v string) {
 					proj.Ctrl.Dispatch(app.SetFontsCmd{MonoFont: &v})
 				})
 			},
@@ -339,9 +339,20 @@ func NewSettingsView(proj *Projection) func() {
 		c := ui.Current()
 		titleBar := c.TitleBar()
 		bindWindowTheme(c, proj)
+		prefetchSystemFonts()
 
 		var searchEl ui.Element
 		bodyScroll := ui.NewScrollState()
+		dismissPopups := ui.NewSignal(uint64(0))
+		dismissAllPopups := func() {
+			dismissPopups.Set(dismissPopups.Peek() + 1)
+		}
+		// 滚动正文时关闭已展开的自定义下拉弹层，避免弹层越过固定 46 DIP 顶栏浮出窗口外。
+		ui.Watch(bodyScroll.Y, func(y, prev float32) {
+			if y != prev {
+				dismissAllPopups()
+			}
+		})
 		// 切换设置分类或修改设置/快捷键搜索词时回到顶部，避免停留在上一次结果的滚动偏移处。
 		ui.Watch(func() settingsScrollKey {
 			sq := strings.TrimSpace(proj.SettingsQuery.Get())
@@ -358,11 +369,12 @@ func NewSettingsView(proj *Projection) func() {
 			bodyScroll.ScrollTo(0, 0)
 		})
 
-		// 独立设置窗口级快捷键：⌘W 关闭设置窗，⌘F 聚焦搜索框，Esc 优先清空搜索其次关闭窗口（忽略长按连发）。
+		// 独立设置窗口级快捷键：⌘W 关闭设置窗，⌘F 先关弹层再聚焦搜索框，Esc 优先清空搜索其次关闭窗口（忽略长按连发）。
 		ui.Shortcut(ui.Cmd, ui.KeyW, func() {
 			closeSettingsWindow(proj)
 		})
 		ui.Shortcut(ui.Cmd, ui.KeyF, func() {
+			dismissAllPopups()
 			if searchEl.Valid() {
 				searchEl.Focus()
 			}
@@ -468,16 +480,16 @@ func NewSettingsView(proj *Projection) func() {
 								return settingsPageKey{tab: proj.SettingsTab.Get()}
 							}, func(k settingsPageKey) {
 								if k.searching {
-									renderSettingsSearchResults(proj)
+									renderSettingsSearchResults(proj, dismissPopups)
 									return
 								}
 								switch k.tab {
 								case "appearance":
-									renderAppearancePage(proj)
+									renderAppearancePage(proj, dismissPopups)
 								case "editor":
-									renderCategorySettings(proj, "editor")
+									renderCategorySettings(proj, "editor", dismissPopups)
 								case "vault":
-									renderCategorySettings(proj, "vault")
+									renderCategorySettings(proj, "vault", dismissPopups)
 								case "extensions":
 									renderExtensionsPage(proj)
 								case "shortcuts":
@@ -485,7 +497,7 @@ func NewSettingsView(proj *Projection) func() {
 								case "about":
 									renderAboutPage()
 								default:
-									renderCategorySettings(proj, "general")
+									renderCategorySettings(proj, "general", dismissPopups)
 								}
 							})
 						})
@@ -655,10 +667,10 @@ func renderSettingsNavItem(proj *Projection, item settingsNavItem) {
 		})
 }
 
-func renderCategorySettings(proj *Projection, category string) {
+func renderCategorySettings(proj *Projection, category string, dismissPopups ui.Reader[uint64]) {
 	var sections []string
 	grouped := make(map[string][]settingEntry)
-	for _, entry := range settingEntries() {
+	for _, entry := range settingEntries(dismissPopups) {
 		if entry.category != category {
 			continue
 		}
@@ -680,8 +692,8 @@ func renderCategorySettings(proj *Projection, category string) {
 	}
 }
 
-func renderAppearancePage(proj *Projection) {
-	entries := settingEntries()
+func renderAppearancePage(proj *Projection, dismissPopups ui.Reader[uint64]) {
+	entries := settingEntries(dismissPopups)
 	var themeEntry settingEntry
 	var fontEntries []settingEntry
 	for _, e := range entries {
@@ -717,15 +729,17 @@ func renderAppearancePage(proj *Projection) {
 	})
 }
 
-func renderSettingsSearchResults(proj *Projection) {
-	ui.Dynamic(func() {
-		rawQuery := strings.TrimSpace(proj.SettingsQuery.Get())
-		q := strings.ToLower(rawQuery)
+func renderSettingsSearchResults(proj *Projection, dismissPopups ui.Reader[uint64]) {
+	// 按归一化后的搜索词重建结果，避免输入末尾空格无谓销毁重挂载搜索结果中的下拉控件。
+	ui.DynamicOn(func() string {
+		return strings.ToLower(strings.TrimSpace(proj.SettingsQuery.Get()))
+	}, func(q string) {
+		rawQuery := strings.TrimSpace(proj.SettingsQuery.Peek())
 		var (
 			matchedSections []string
 			grouped         = make(map[string][]settingEntry)
 		)
-		for _, entry := range settingEntries() {
+		for _, entry := range settingEntries(dismissPopups) {
 			hay := strings.ToLower(entry.title + " " + entry.desc + " " + entry.keywords + " " + entry.section + " " + settingsCategoryTitle(entry.category))
 			if !strings.Contains(hay, q) {
 				continue
@@ -853,26 +867,6 @@ func renderAutoSaveSwitch(proj *Projection) {
 		OnChange(func() {
 			proj.Ctrl.Dispatch(app.SetAutoSaveCmd{Enabled: sig.Peek()})
 		})
-}
-
-func renderFontSettingInput(
-	sig *ui.Signal[string],
-	placeholder string,
-	label string,
-	apply func(string),
-) {
-	draft := ui.NewSignal(sig.Peek())
-	ui.Watch(sig.Get, func(v, _ string) {
-		draft.Set(v)
-	})
-	ui.Row().Style(s.Gap(6), s.Align(s.Center), s.NoShrink(true)).Children(func() {
-		ui.TextInput(draft).
-			Placeholder(placeholder).
-			OnSubmit(func() { apply(draft.Peek()) }).
-			Label(label).
-			Style(s.Width(156), s.Height(26))
-		settingsActionBtn("应用", func() { apply(draft.Peek()) })
-	})
 }
 
 func renderExtensionsPage(proj *Projection) {

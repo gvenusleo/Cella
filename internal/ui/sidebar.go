@@ -132,13 +132,7 @@ func renderSidebarTopBar(proj *Projection) {
 				s.Gap(2),
 				s.Radius(theme.RadiusPopup),
 				s.Dynamic(func() s.Attr {
-					p := paletteOf(c)
-					return s.Of(
-						s.Background(p.Popup),
-						s.BorderWidth(1),
-						s.BorderColor(p.PopupBorder),
-						s.Shadow(s.BoxShadow{Y: 6, Blur: 18, Color: p.Shadow}),
-					)
+					return popupSurfaceAttr(c)
 				}),
 			)
 			renderSidebarMenuItem(moreMenu, "新建笔记", newNoteKey, theme.IconFilePlus, func() {
@@ -602,20 +596,15 @@ func renderSidebarFooter(proj *Projection) {
 				)
 			})
 
-		ui.Popover(switcherBtn, proj.VaultMenuOpen, func(panel ui.Element) {
+		ui.PopoverBase(switcherBtn, proj.VaultMenuOpen, func(panel ui.Element) {
 			panel.Style(
 				s.Width(252),
 				s.Padding(6),
 				s.Gap(2),
 				s.Radius(theme.RadiusPopup),
+				s.Overflow(s.Clip),
 				s.Dynamic(func() s.Attr {
-					p := paletteOf(c)
-					return s.Of(
-						s.Background(p.Popup),
-						s.BorderWidth(1),
-						s.BorderColor(p.PopupBorder),
-						s.Shadow(s.BoxShadow{Y: 6, Blur: 18, Color: p.Shadow}),
-					)
+					return popupSurfaceAttr(c)
 				}),
 			)
 			ui.Text("切换知识库").Style(
@@ -648,32 +637,22 @@ func renderSidebarFooter(proj *Projection) {
 								s.Justify(s.Start),
 								s.Hover(s.Background(s.Palette.SurfaceHover)),
 								s.Dynamic(func() s.Attr {
-									if isCurrent() {
-										return s.Background(paletteOf(c).CurrentFile)
-									}
-									return s.Attr{}
+									return popupOptionRowAttr(c, isCurrent())
 								}),
 							).
 							Children(func() {
 								ui.Column().Style(s.Gap(1), s.Grow(1), s.MinWidth(0)).Children(func() {
 									ui.Text(name).Style(
 										s.FontSize(theme.FontUIRegular),
-										s.FontWeight(s.Medium),
-										s.TextColor(s.Palette.Text),
 										s.SingleLine(true),
+										s.Dynamic(func() s.Attr {
+											return popupOptionLabelAttr(c, isCurrent())
+										}),
 									)
 									ui.Text(shortDir).Style(
 										s.FontSize(theme.FontUISmall),
 										s.TextColor(s.Palette.TextMuted),
 										s.SingleLine(true),
-									)
-								})
-								ui.Show(isCurrent, func() {
-									ui.Icon(theme.IconCheck.StaticSVG()).Style(
-										s.Width(13),
-										s.Height(13),
-										s.TextColor(s.Palette.Accent),
-										s.NoShrink(true),
 									)
 								})
 							})
