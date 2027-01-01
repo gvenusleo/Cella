@@ -37,10 +37,10 @@
 
 ### 3.1 语法扫描封装与文档快照
 
-仅在 `parser.go` 内封装无 GUI 依赖的 `mygo/ui/markdown/parser`，对外返回 Cella 的文档快照。通过 `parser.New` 显式选择 `GFM`、`ExtFootnotes`、`ExtAlerts`、`ExtMath` 与 `ExtDollarMath`，覆盖首版语法和数学源码保留需求。
+仅在 `parser*.go` 内封装无 GUI 依赖的 `mygo/ui/markdown/parser`，对外返回 Cella 的文档快照。通过 `parser.New` 显式选择 `GFM`、`ExtFootnotes`、`ExtAlerts`、`ExtMath` 与 `ExtDollarMath`，覆盖首版语法和数学源码保留需求。
 
 - **文首 YAML Frontmatter** 仅接受从字节 `0` 开始（`src[0] == '-'`，显式排除 MyGo `ExtFrontmatter` 会跳过的 UTF-8 BOM）的独立 `---` 行（线长不超过 `256` 字节）与配对的 `---` 或 `...` 闭合行。合法头部启用 `ExtFrontmatter`，复用原生块及其范围。遇到 `...` 闭合时，仅在解析输入中将首个有效闭合分隔符等长替换为 `---`，保留缓冲区原文与字节偏移，且后续切片、哈希与展示一律读取 `core/text.Snapshot` 而非 `parser.Document.Source()`。缺少闭合行、头部无效或以 `+++` 开头时关闭该扩展，按正文解析。属性提取由 Cella 负责。
-- **引用链接定义与完整行边界规范化**：`mygo/ui/markdown/parser` 不导出内部引用表且会在终结阶段移除纯定义段落，同时 `Block.End` 在 Setext 标题（不含 `\n===`）、带闭合 `#` 的 ATX 标题、表格行末 `|`、空引用（`Start == End`）与 `ExtAlerts` 独立首行（遗留 0 行 `Paragraph`）等处存在截断或空块。`parser.go` 须从原文独立扫描 `LinkDefs`，将 `Document.Ranges`、`Leaves` 与 `BlockHashes` 统一规范化到完整源码行范围，并将解析块间隙中的引用定义行保留为可点击与可编辑槽位。
+- **引用链接定义与完整行边界规范化**：`mygo/ui/markdown/parser` 不导出内部引用表且会在终结阶段移除纯定义段落，同时 `Block.End` 在 Setext 标题（不含 `\n===`）、带闭合 `#` 的 ATX 标题、表格行末 `|`、空引用（`Start == End`）与 `ExtAlerts` 独立首行（遗留 0 行 `Paragraph`）等处存在截断或空块。`parser*.go` 须从原文独立扫描 `LinkDefs`，将 `Document.Ranges`、`Leaves` 与 `BlockHashes` 统一规范化到完整源码行范围，并将解析块间隙中的引用定义行保留为可点击与可编辑槽位。
 - **基于原文切片的双链切分与 `<details>` 配对**：不在已经过转义解码或拆分的 `Inline.Text` 上匹配双链，而是在构建 `Inline` 时直接扫描对应原文切片 `src[inl.Start:inl.End]` 识别未转义的 `[[...]]` 与 `![[...]]`（同时跳过 `Code`、`HTML`、`Link`、`Image`、`Math` 内部，在表格单元格内兼容 `\|` 转义，并防范 `ExtAutolinks` 或同名引用定义将双链拆断），确保转义符（如 `\[[foo]]`）生效且每个双链片段拥有精确的原文字节偏移。因为 `parser` 将 `<details>` 按 HTML 块类型 6 在首个空行处截断，跨空行的 `<details>` 配对与嵌套层数上限由 Cella 在文档快照层补齐。
 
 统一产出不可变 `Document` 快照：

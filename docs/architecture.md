@@ -43,7 +43,7 @@ Cella 是一款**本地优先、纯原生跨平台**的个人知识库软件，�
 
 - `internal/core/*` 与 `internal/app` **严禁导入** `github.com/egoist/mygo` 或 `internal/ui`。所有核心业务、工作区流转与并发冲突逻辑均可在无 GUI 窗口下直接测试。
 - `internal/ui` 严格充当**只读投影与输入翻译层**：仅读取 `internal/app` 暴露的视图状态进行布局与绘制，并将键盘、鼠标、拖拽与 IME 事件翻译为 `Command` 派发给 `internal/app`；禁止在 `internal/ui` 中直接执行文件 I/O、索引变更或管理异步生命周期。
-- `internal/ext/<name>` 拆分为纯领域逻辑包与薄视图适配层（调用 `internal/ui` 原语）。领域包严禁依赖 MyGo GUI 与渲染层（`mygo`、`mygo/ui`）或 `internal/ui`。仅 `internal/ext/markdown/parser.go` 可封装无 GUI 依赖的 `mygo/ui/markdown/parser`，不得对外暴露其类型。
+- `internal/ext/<name>` 拆分为纯领域逻辑包与薄视图适配层（调用 `internal/ui` 原语）。领域包严禁依赖 MyGo GUI 与渲染层（`mygo`、`mygo/ui`）或 `internal/ui`。仅 `internal/ext/markdown/parser*.go` 可封装无 GUI 依赖的 `mygo/ui/markdown/parser`，不得对外暴露其类型。
 - `internal/ext/*` 之间**禁止直接相互导入**。跨扩展定位、检索与嵌入一律经由 `core/index` 与 `core/ext` 提供的内核契约协作。
 
 ---

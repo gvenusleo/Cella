@@ -13,7 +13,7 @@ Cella 是使用 Go 与 MyGo 构建的本地优先、纯原生跨平台个人知�
 
 ## 工程红线
 
-- **依赖隔离**：`internal/core/*`、`internal/app` 与扩展的领域包严禁导入 MyGo GUI 层（`mygo`、`mygo/ui`）或 `internal/ui`（仅 `internal/ext/markdown/parser.go` 允许内部薄封装无 GUI 依赖的 `mygo/ui/markdown/parser`）；`internal/ui` 只做只读投影与输入到 `Command` 的翻译；`internal/ext/*` 之间禁止直接互引。
+- **依赖隔离**：`internal/core/*`、`internal/app` 与扩展的领域包严禁导入 MyGo GUI 层（`mygo`、`mygo/ui`）或 `internal/ui`（仅 `internal/ext/markdown/parser*.go` 允许内部薄封装无 GUI 依赖的 `mygo/ui/markdown/parser`）；`internal/ui` 只做只读投影与输入到 `Command` 的翻译；`internal/ext/*` 之间禁止直接互引。
 - **界面状态**只在主线程读写。慢操作在后台执行，结果通过 `Window.Update` 回到主线程。视图也可在启动任务前取得 `c := ui.Current()`，随后用 `c.Post` 回传结果。解析、索引与渲染等只读快照任务按 `VaultGen` / `DocID` / `Revision` 丢弃过期结果。同一文档的磁盘保存严格串行，成功回执按 `VaultGen` / `SessionID` 更新已落盘基准（不因内存版本前进丢弃），失败回执保留未保存态并释放队列。
 - **MyGo 1.0 视图**每次挂载时构建一次。用 `ui.Signal` 表示视图状态，`ui.Memo` 派生显示值，在属性绑定中读取信号。动态结构用 `ui.Show`、`ui.For`、`ui.Dynamic`，列表以稳定 ID 为键。元素引用可经 `.Ref(&el)` 在挂载期持有。`Draw` 仅绘制，用 `Peek()` 读取信号，数据变化后由事件处理器或 `ui.Effect` / `ui.Watch` 调用 `el.Repaint()`。组件资源用 `ui.OnCleanup` 释放。
 
