@@ -6,6 +6,7 @@ import (
 
 	"github.com/egoist/mygo"
 	_ "github.com/egoist/mygo/locales/zh-Hans"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -20,8 +21,8 @@ func main() {
 			MinHeight:     480,
 			StateKey:      "main",
 			TitleBarStyle: mygo.TitleBarHidden,
-			Content: ui.View(func(c *ui.Context) {
-				ui.Column(c).Fill()
+			Content: ui.View(func() {
+				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill))
 			}),
 		})
 	})

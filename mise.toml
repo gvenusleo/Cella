@@ -16,7 +16,7 @@ run = "rm -rf /Applications/Cella.app && ditto build/darwin-arm64/Cella.app /App
 
 [tasks.skills]
 description = "更新 Agent Skills"
-run = "npx skills update -p -y && go tool mygo install-skills"
+run = "npx skills update -p -y"
 
 [tasks.fmt]
 description = "gofmt 格式化"
