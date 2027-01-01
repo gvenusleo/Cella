@@ -14,6 +14,31 @@ import (
 
 const maxAttachmentRetries = 1000
 
+// Exists 通过 *os.Root 检查规范化路径是否在 Vault 内存在。
+func (v *Vault) Exists(docPath string) bool {
+	cleaned, err := CleanDocPath(docPath)
+	if err != nil {
+		return false
+	}
+	if _, err := v.resolveTargetRel(cleaned); err != nil {
+		return false
+	}
+	_, err = v.fsRoot.Lstat(cleaned)
+	return err == nil
+}
+
+// CreateDir 在 Vault 内经 *os.Root 安全创建目录（不跟随逃出根目录的软链）。
+func (v *Vault) CreateDir(dirPath string) error {
+	cleaned, err := CleanDocPath(dirPath)
+	if err != nil {
+		return err
+	}
+	if _, err := v.resolveTargetRel(cleaned); err != nil {
+		return err
+	}
+	return v.fsRoot.MkdirAll(cleaned, 0o755)
+}
+
 // CreateFile 在 Vault 内独占创建新文本文件；目标已存在时返回 ErrExists，绝不覆写。
 func (v *Vault) CreateFile(docPath string, initial []byte) (FileStamp, error) {
 	if err := validateTextBytes(initial); err != nil {

@@ -1,0 +1,1247 @@
+package ui
+
+import (
+	"fmt"
+	"strings"
+
+	"cella/internal/app"
+	"cella/internal/core/config"
+	"cella/internal/ui/theme"
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+)
+
+type settingsNavItem struct {
+	id    string
+	label string
+	icon  *ui.SVG
+}
+
+var settingsNavItems = []settingsNavItem{
+	{"general", "通用", theme.IconSliders},
+	{"appearance", "外观", theme.IconPalette},
+	{"editor", "编辑", theme.IconEdit},
+	{"vault", "文件与知识库", theme.IconFolder},
+	{"extensions", "内置扩展", theme.IconBlocks},
+	{"shortcuts", "快捷键", theme.IconKeyboard},
+	{"about", "关于", theme.IconInfo},
+}
+
+func settingsCategoryTitle(id string) string {
+	for _, item := range settingsNavItems {
+		if item.id == id {
+			return item.label
+		}
+	}
+	return "通用"
+}
+
+type shortcutEntry struct {
+	group  string
+	action string
+	keys   string
+	caps   []string
+}
+
+func platformShortcuts() []shortcutEntry {
+	cmdCap, shiftCap := "Ctrl", "Shift"
+	if ui.Cmd == ui.Super {
+		cmdCap, shiftCap = "⌘", "⇧"
+	}
+	return []shortcutEntry{
+		{"窗口与导航", "切换左侧栏", "cmd+\\ ctrl+\\ ⌘\\", []string{cmdCap, "\\"}},
+		{"窗口与导航", "快速打开笔记", "cmd+p ctrl+p ⌘p", []string{cmdCap, "P"}},
+		{"窗口与导航", "打开设置窗口", "cmd+, ctrl+, ⌘,", []string{cmdCap, ","}},
+		{"文档与标签", "新建笔记", "cmd+n ctrl+n ⌘n", []string{cmdCap, "N"}},
+		{"文档与标签", "保存当前文档", "cmd+s ctrl+s ⌘s", []string{cmdCap, "S"}},
+		{"文档与标签", "关闭当前标签", "cmd+w ctrl+w ⌘w", []string{cmdCap, "W"}},
+		{"文档与标签", "切换上一标签", "cmd+shift+[ ctrl+shift+[ ⌘⇧[", []string{cmdCap, shiftCap, "["}},
+		{"文档与标签", "切换下一标签", "cmd+shift+] ctrl+shift+] ⌘⇧]", []string{cmdCap, shiftCap, "]"}},
+		{"文档与标签", "按序号切换标签", "cmd+1 cmd+9 ctrl+1 ⌘1 ⌘9", []string{cmdCap, "1–9"}},
+	}
+}
+
+type settingEntry struct {
+	id         string
+	category   string
+	section    string
+	title      string
+	desc       string
+	keywords   string
+	isModified func(*Projection) bool
+	reset      func(*Projection)
+	control    func(*Projection)
+}
+
+func settingEntries() []settingEntry {
+	return []settingEntry{
+		{
+			id:       "general.vault",
+			category: "general",
+			section:  "知识库",
+			title:    "当前知识库",
+			desc:     "切换其他本地知识库目录，所有笔记与配置均以开放文件存储",
+			keywords: "vault workspace 目录 知识库 切换",
+			control: func(proj *Projection) {
+				ui.Row().Style(s.Gap(8), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+					ui.Text(proj.VaultName).Style(
+						s.FontSize(theme.FontUISmall),
+						s.TextColor(s.Palette.TextMuted),
+						s.NoWrap(true),
+					)
+					settingsActionBtn("切换目录…", func() {
+						if proj.Actions.PickVaultFolder != nil {
+							proj.Actions.PickVaultFolder()
+						}
+					})
+				})
+			},
+		},
+		{
+			id:       "general.autosave",
+			category: "general",
+			section:  "保存与安全",
+			title:    "自动保存",
+			desc:     "编辑停顿后经单飞串行队列原子落盘，遇到外部修改冲突时自动暂停",
+			keywords: "autosave save editor 自动保存 落盘 冲突 编辑",
+			isModified: func(proj *Projection) bool {
+				return !proj.AutoSave.Get()
+			},
+			reset: func(proj *Projection) {
+				proj.Ctrl.Dispatch(app.SetAutoSaveCmd{Enabled: true})
+			},
+			control: func(proj *Projection) {
+				renderAutoSaveSwitch(proj)
+			},
+		},
+		{
+			id:       "appearance.theme",
+			category: "appearance",
+			section:  "主题配色",
+			title:    "配色模式",
+			desc:     "默认跟随系统切换晴昼与夜岩，也可固定为宣纸",
+			keywords: "theme dark light day paper night 主题 配色 深色 浅色 晴昼 宣纸 夜岩",
+			isModified: func(proj *Projection) bool {
+				return proj.ThemeMode.Get().ResolvedTheme() != config.ThemeSystem
+			},
+			reset: func(proj *Projection) {
+				proj.Ctrl.Dispatch(app.SetThemeCmd{Mode: config.ThemeSystem})
+			},
+			control: func(proj *Projection) {
+				modes := [4]config.ThemeMode{
+					config.ThemeSystem,
+					config.ThemeDay,
+					config.ThemePaper,
+					config.ThemeNight,
+				}
+				modeIndex := func(cur config.ThemeMode) int {
+					for i, m := range modes {
+						if m == cur {
+							return i
+						}
+					}
+					return 0
+				}
+				renderSegmentedControl(
+					"配色模式",
+					[]string{"跟随系统", "晴昼", "宣纸", "夜岩"},
+					modeIndex(proj.ThemeMode.Peek().ResolvedTheme()),
+					func() int { return modeIndex(proj.ThemeMode.Get().ResolvedTheme()) },
+					func(i int) {
+						if i >= 0 && i < len(modes) {
+							proj.Ctrl.Dispatch(app.SetThemeCmd{Mode: modes[i]})
+						}
+					},
+				)
+			},
+		},
+		{
+			id:       "appearance.uifont",
+			category: "appearance",
+			section:  "字体",
+			title:    "界面字体",
+			desc:     "留空时默认跟随系统无衬线字体（macOS 苹方 / SF Pro）",
+			keywords: "font ui typography 界面 字体",
+			isModified: func(proj *Projection) bool {
+				return proj.UIFont.Get() != ""
+			},
+			reset: func(proj *Projection) {
+				empty := ""
+				proj.Ctrl.Dispatch(app.SetFontsCmd{UIFont: &empty})
+			},
+			control: func(proj *Projection) {
+				renderFontSettingInput(proj.UIFont, "系统默认", "界面字体", func(v string) {
+					proj.Ctrl.Dispatch(app.SetFontsCmd{UIFont: &v})
+				})
+			},
+		},
+		{
+			id:       "appearance.prosefont",
+			category: "appearance",
+			section:  "字体",
+			title:    "正文阅读字体",
+			desc:     "用于笔记正文与长文阅读，留空时跟随界面字体",
+			keywords: "font prose reading serif 正文 阅读 字体",
+			isModified: func(proj *Projection) bool {
+				return proj.ProseFont.Get() != ""
+			},
+			reset: func(proj *Projection) {
+				empty := ""
+				proj.Ctrl.Dispatch(app.SetFontsCmd{ProseFont: &empty})
+			},
+			control: func(proj *Projection) {
+				renderFontSettingInput(proj.ProseFont, "跟随界面字体", "正文阅读字体", func(v string) {
+					proj.Ctrl.Dispatch(app.SetFontsCmd{ProseFont: &v})
+				})
+			},
+		},
+		{
+			id:       "appearance.monofont",
+			category: "appearance",
+			section:  "字体",
+			title:    "等宽代码字体",
+			desc:     "用于代码块与纯源码视图，留空时跟随系统等宽字体",
+			keywords: "font mono code 等宽 代码 字体",
+			isModified: func(proj *Projection) bool {
+				return proj.MonoFont.Get() != ""
+			},
+			reset: func(proj *Projection) {
+				empty := ""
+				proj.Ctrl.Dispatch(app.SetFontsCmd{MonoFont: &empty})
+			},
+			control: func(proj *Projection) {
+				renderFontSettingInput(proj.MonoFont, "系统等宽", "等宽代码字体", func(v string) {
+					proj.Ctrl.Dispatch(app.SetFontsCmd{MonoFont: &v})
+				})
+			},
+		},
+		{
+			id:       "editor.readingwidth",
+			category: "editor",
+			section:  "阅读排版",
+			title:    "阅读列宽度",
+			desc:     "正文区域居中最大宽度，兼顾专注阅读与宽屏",
+			keywords: "width reading layout 宽度 排版 阅读列 640 720 860",
+			isModified: func(proj *Projection) bool {
+				return proj.ReadingWidth.Get() != 720
+			},
+			reset: func(proj *Projection) {
+				proj.Ctrl.Dispatch(app.SetReadingWidthCmd{Width: 720})
+			},
+			control: func(proj *Projection) {
+				widths := [4]int{640, 720, 860, 0}
+				widthIndex := func(cur int) int {
+					for i, w := range widths {
+						if w == cur {
+							return i
+						}
+					}
+					return 1
+				}
+				renderSegmentedControl(
+					"阅读列宽度",
+					[]string{"紧凑 640", "标准 720", "宽栏 860", "铺满"},
+					widthIndex(proj.ReadingWidth.Peek()),
+					func() int { return widthIndex(proj.ReadingWidth.Get()) },
+					func(i int) {
+						if i >= 0 && i < len(widths) {
+							proj.Ctrl.Dispatch(app.SetReadingWidthCmd{Width: widths[i]})
+						}
+					},
+				)
+			},
+		},
+		{
+			id:       "vault.assetsdir",
+			category: "vault",
+			section:  "附件与资源",
+			title:    "附件存放目录",
+			desc:     "相对知识库根目录，粘贴图片与导入附件将落盘至该目录",
+			keywords: "assets attachment image folder 附件 图片 目录",
+			isModified: func(proj *Projection) bool {
+				return proj.AssetsDir.Get() != "assets"
+			},
+			reset: func(proj *Projection) {
+				proj.Ctrl.Dispatch(app.SetAssetsDirCmd{Dir: "assets"})
+			},
+			control: func(proj *Projection) {
+				draft := ui.NewSignal(proj.AssetsDir.Peek())
+				ui.Watch(proj.AssetsDir.Get, func(v, _ string) {
+					draft.Set(v)
+				})
+				ui.Row().Style(s.Gap(6), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+					ui.TextInput(draft).
+						Placeholder("assets").
+						OnSubmit(func() {
+							proj.Ctrl.Dispatch(app.SetAssetsDirCmd{Dir: draft.Peek()})
+						}).
+						Label("附件目录").
+						Style(s.Width(136), s.Height(26))
+					settingsActionBtn("更新", func() {
+						proj.Ctrl.Dispatch(app.SetAssetsDirCmd{Dir: draft.Peek()})
+					})
+				})
+			},
+		},
+		{
+			id:       "vault.root",
+			category: "vault",
+			section:  "存储位置",
+			title:    "知识库目录",
+			desc:     "在系统文件管理器中查看当前打开的本地知识库文件夹",
+			keywords: "vault root finder directory 知识库 路径 访达 目录",
+			control: func(proj *Projection) {
+				settingsActionBtn("显示目录", func() {
+					proj.Ctrl.Dispatch(app.RevealVaultMetaCmd{})
+				})
+			},
+		},
+		{
+			id:       "vault.config",
+			category: "vault",
+			section:  "存储位置",
+			title:    "知识库配置文件",
+			desc:     "位于 .cella/config.json，采用开放 JSON 格式并纳入跨设备同步",
+			keywords: "config json .cella 配置文件 同步",
+			control: func(proj *Projection) {
+				settingsActionBtn("显示文件", func() {
+					proj.Ctrl.Dispatch(app.RevealVaultMetaCmd{RelPath: "config.json"})
+				})
+			},
+		},
+	}
+}
+
+type settingsPageKey struct {
+	tab       string
+	searching bool
+}
+
+// NewSettingsView 构建带原生红绿灯的独立设置窗口视图（严格对齐 Winc 独立设置窗口，docs/ui.md §5.4）。
+func NewSettingsView(proj *Projection) func() {
+	return func() {
+		c := ui.Current()
+		titleBar := c.TitleBar()
+		bindWindowTheme(c, proj)
+
+		var searchEl ui.Element
+
+		// 独立设置窗口级快捷键：⌘W 关闭设置窗，⌘F 聚焦搜索框，Esc 优先清空搜索其次关闭窗口。
+		ui.Shortcut(ui.Cmd, ui.KeyW, func() {
+			closeSettingsWindow(proj)
+		})
+		ui.Shortcut(ui.Cmd, ui.KeyF, func() {
+			if searchEl.Valid() {
+				searchEl.Focus()
+			}
+		})
+		ui.Shortcut(0, ui.KeyEscape, func() {
+			if proj.SettingsQuery.Peek() != "" {
+				proj.SettingsQuery.Set("")
+				return
+			}
+			if proj.SettingsTab.Peek() == "shortcuts" && proj.ShortcutsQuery.Peek() != "" {
+				proj.ShortcutsQuery.Set("")
+				return
+			}
+			closeSettingsWindow(proj)
+		})
+
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Height(s.Fill),
+			s.Background(s.Palette.Surface),
+		).Children(func() {
+			// 左侧 200 DIP 导航栏（group_bg）：macOS 留出顶部 46 DIP 交通灯拖动带，其余平台紧凑留白。
+			ui.Column().Style(
+				s.Width(theme.SettingsNavW),
+				s.NoShrink(true),
+				s.Height(s.Fill),
+				s.Dynamic(func() s.Attr {
+					return s.Background(paletteOf(c).GroupBg)
+				}),
+			).Children(func() {
+				ui.Box().DragWindow().Style(
+					s.Width(s.Fill),
+					s.NoShrink(true),
+					s.Dynamic(func() s.Attr {
+						tb := titleBar.Get()
+						if tb.Left > 0 {
+							return s.Height(max(tb.Height, theme.SettingsHeaderH))
+						}
+						return s.Height(14)
+					}),
+				)
+
+				// Winc 风格左侧顶部「搜索设置」框。
+				ui.Box().Style(s.Width(s.Fill), s.Padding(0, 10, 10, 10), s.NoShrink(true)).Children(func() {
+					renderSettingsSearchBox(proj.SettingsQuery, "搜索设置", "搜索设置", &searchEl)
+				})
+
+				// 可滚动分类列表。
+				ui.ScrollView().Style(
+					s.Width(s.Fill),
+					s.Grow(1),
+					s.MinHeight(0),
+					s.Padding(0, 10, 12, 10),
+				).Children(func() {
+					ui.Column().Style(s.Width(s.Fill), s.Gap(3)).Children(func() {
+						for _, item := range settingsNavItems {
+							renderSettingsNavItem(proj, item)
+						}
+					})
+				})
+			})
+
+			// 左右分栏 1 DIP 极细竖线（对齐 Winc draw_standalone）。
+			ui.Box().Style(
+				s.Width(1),
+				s.Height(s.Fill),
+				s.NoShrink(true),
+				s.Dynamic(func() s.Attr {
+					return s.Background(paletteOf(c).Separator)
+				}),
+			)
+
+			// 右侧内容区（card）：顶部 46 DIP 面包屑顶栏 + 可滚动设置正文（最大宽 680 DIP 居中）。
+			ui.Column().Style(
+				s.Grow(1),
+				s.MinWidth(0),
+				s.Height(s.Fill),
+				s.Dynamic(func() s.Attr {
+					return s.Background(paletteOf(c).Card)
+				}),
+			).Children(func() {
+				renderSettingsTopBar(proj, titleBar)
+
+				ui.ScrollView().Style(
+					s.Width(s.Fill),
+					s.Grow(1),
+					s.MinHeight(0),
+					s.Padding(16, 20, 28, 20),
+				).Children(func() {
+					ui.Column().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+						ui.Column().Style(
+							s.Width(s.Fill),
+							s.MaxWidth(theme.SettingsBodyMaxW),
+							s.Gap(18),
+						).Children(func() {
+							// 按 (tab, searching) 切换页面，避免搜索或交互时无谓销毁重挂载整页。
+							ui.DynamicOn(func() settingsPageKey {
+								searching := strings.TrimSpace(proj.SettingsQuery.Get()) != ""
+								if searching {
+									return settingsPageKey{searching: true}
+								}
+								return settingsPageKey{tab: proj.SettingsTab.Get()}
+							}, func(k settingsPageKey) {
+								if k.searching {
+									renderSettingsSearchResults(proj)
+									return
+								}
+								switch k.tab {
+								case "appearance":
+									renderAppearancePage(proj)
+								case "editor":
+									renderCategorySettings(proj, "editor")
+								case "vault":
+									renderCategorySettings(proj, "vault")
+								case "extensions":
+									renderExtensionsPage(proj)
+								case "shortcuts":
+									renderShortcutsPage(proj)
+								case "about":
+									renderAboutPage()
+								default:
+									renderCategorySettings(proj, "general")
+								}
+							})
+						})
+					})
+				})
+			})
+		})
+	}
+}
+
+func closeSettingsWindow(proj *Projection) {
+	proj.Ctrl.Dispatch(app.SetSettingsOpenCmd{Open: false})
+	if proj.Actions.CloseSettingsWindow != nil {
+		proj.Actions.CloseSettingsWindow()
+	}
+}
+
+func renderSettingsTopBar(proj *Projection, titleBar ui.Reader[ui.TitleBar]) {
+	c := ui.Current()
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.NoShrink(true),
+		s.Align(s.Center),
+		s.Justify(s.SpaceBetween),
+		s.Gap(12),
+		s.BorderWidth(0, 0, 1, 0),
+		s.Dynamic(func() s.Attr {
+			tb := titleBar.Get()
+			h := max(tb.Height, theme.SettingsHeaderH)
+			rightPad := float32(18)
+			if tb.Right > 0 {
+				rightPad = max(rightPad, tb.Right+10)
+			}
+			return s.Of(
+				s.Height(h),
+				s.Padding(0, rightPad, 0, 20),
+				s.BorderColor(paletteOf(c).Separator),
+			)
+		}),
+	).Children(func() {
+		// 左侧面包屑与中间空白原生可拖动窗口。
+		ui.Row().DragWindow().Style(
+			s.Grow(1),
+			s.Height(s.Fill),
+			s.Align(s.Center),
+			s.Gap(6),
+		).Children(func() {
+			ui.Text("设置").Style(
+				s.FontSize(theme.FontUIRegular),
+				s.TextColor(s.Palette.TextMuted),
+				s.NoWrap(true),
+			)
+			ui.Icon(theme.IconChevronRight).Style(
+				s.Width(11),
+				s.Height(11),
+				s.NoShrink(true),
+				s.Dynamic(func() s.Attr { return s.TextColor(paletteOf(c).TextDim) }),
+			)
+			ui.Text(func() string {
+				if strings.TrimSpace(proj.SettingsQuery.Get()) != "" {
+					return "搜索结果"
+				}
+				return settingsCategoryTitle(proj.SettingsTab.Get())
+			}).Style(
+				s.FontSize(theme.FontUIRegular),
+				s.FontWeight(s.Medium),
+				s.TextColor(s.Palette.Text),
+				s.NoWrap(true),
+			)
+		})
+
+		// 快捷键页在顶栏右侧嵌入独立搜索框（对齐 Winc keys.rs，窄窗叠加右侧系统控件时自动收缩避让）。
+		ui.Show(func() bool {
+			return strings.TrimSpace(proj.SettingsQuery.Get()) == "" && proj.SettingsTab.Get() == "shortcuts"
+		}, func() {
+			ui.Box().Style(s.Basis(220), s.MaxWidth(220), s.MinWidth(110), s.Shrink(1)).Children(func() {
+				renderSettingsSearchBox(proj.ShortcutsQuery, "搜索快捷键", "搜索快捷键", nil)
+			})
+		})
+	})
+}
+
+func renderSettingsSearchBox(
+	query *ui.Signal[string],
+	placeholder string,
+	label string,
+	ref *ui.Element,
+) {
+	c := ui.Current()
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.Height(28),
+		s.Padding(0, 6, 0, 8),
+		s.Gap(6),
+		s.Radius(theme.RadiusRow),
+		s.Align(s.Center),
+		s.Dynamic(func() s.Attr {
+			return s.Background(paletteOf(c).SelectedInactive)
+		}),
+	).Children(func() {
+		ui.Icon(theme.IconSearch).Style(
+			s.Width(13),
+			s.Height(13),
+			s.NoShrink(true),
+			s.Dynamic(func() s.Attr { return s.TextColor(paletteOf(c).TextDim) }),
+		)
+		inp := ui.TextInput(query).
+			Placeholder(placeholder).
+			Label(label).
+			FocusRing(false).
+			Style(
+				s.Grow(1),
+				s.MinWidth(0),
+				s.Height(24),
+				s.Padding(0),
+				s.Background(s.Transparent),
+				s.BorderWidth(0),
+				s.FontSize(theme.FontUIRegular),
+				s.TextColor(s.Palette.Text),
+			)
+		if ref != nil {
+			inp.Ref(ref)
+		}
+		ui.Show(func() bool { return query.Get() != "" }, func() {
+			ui.ButtonBase().
+				Label("清空"+label).
+				OnClick(func() { query.Set("") }).
+				Style(
+					s.Width(16),
+					s.Height(16),
+					s.Radius(4),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.NoShrink(true),
+					s.TextColor(s.Palette.TextMuted),
+					s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
+				).
+				Children(func() {
+					ui.Icon(theme.IconClose).Style(s.Width(10), s.Height(10))
+				})
+		})
+	})
+}
+
+func renderSettingsNavItem(proj *Projection, item settingsNavItem) {
+	c := ui.Current()
+	ui.ButtonBase().
+		Label(item.label).
+		OnClick(func() {
+			proj.SettingsQuery.Set("")
+			proj.Ctrl.Dispatch(app.SetSettingsOpenCmd{Open: true, Tab: item.id})
+		}).
+		Style(
+			s.Width(s.Fill),
+			s.Height(28),
+			s.Padding(0, 10),
+			s.Gap(8),
+			s.Radius(theme.RadiusTab),
+			s.Align(s.Center),
+			s.Justify(s.Start),
+			s.Hover(s.Background(s.Palette.SurfaceHover)),
+			s.Dynamic(func() s.Attr {
+				p := paletteOf(c)
+				searching := strings.TrimSpace(proj.SettingsQuery.Get()) != ""
+				if !searching && proj.SettingsTab.Get() == item.id {
+					return s.Of(
+						s.Background(p.SelectedInactive),
+						s.TextColor(p.Text),
+						s.Hover(s.Background(p.SelectedInactive)),
+					)
+				}
+				return s.TextColor(p.Text)
+			}),
+		).
+		Children(func() {
+			ui.Icon(item.icon).Style(
+				s.Width(14),
+				s.Height(14),
+				s.NoShrink(true),
+				s.Dynamic(func() s.Attr {
+					p := paletteOf(c)
+					searching := strings.TrimSpace(proj.SettingsQuery.Get()) != ""
+					if !searching && proj.SettingsTab.Get() == item.id {
+						return s.TextColor(p.Text)
+					}
+					return s.TextColor(p.TextMuted)
+				}),
+			)
+			ui.Text(item.label).Style(s.FontSize(theme.FontUIRegular), s.NoWrap(true))
+		})
+}
+
+func renderCategorySettings(proj *Projection, category string) {
+	var sections []string
+	grouped := make(map[string][]settingEntry)
+	for _, entry := range settingEntries() {
+		if entry.category != category {
+			continue
+		}
+		if _, ok := grouped[entry.section]; !ok {
+			sections = append(sections, entry.section)
+		}
+		grouped[entry.section] = append(grouped[entry.section], entry)
+	}
+	for _, sec := range sections {
+		rows := grouped[sec]
+		settingsSection(sec, func() {
+			for i, entry := range rows {
+				if i > 0 {
+					settingsDivider()
+				}
+				renderSettingEntryRow(proj, entry)
+			}
+		})
+	}
+}
+
+func renderAppearancePage(proj *Projection) {
+	entries := settingEntries()
+	var themeEntry settingEntry
+	var fontEntries []settingEntry
+	for _, e := range entries {
+		if e.id == "appearance.theme" {
+			themeEntry = e
+		} else if e.category == "appearance" && e.section == "字体" {
+			fontEntries = append(fontEntries, e)
+		}
+	}
+
+	settingsSection("主题配色", func() {
+		renderSettingEntryRow(proj, themeEntry)
+		settingsDivider()
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Padding(14, 14, 12, 14),
+			s.Gap(18),
+			s.Wrap(true),
+		).Children(func() {
+			renderThemePreviewCard(proj, "晴昼", config.ThemeDay, theme.Day)
+			renderThemePreviewCard(proj, "宣纸", config.ThemePaper, theme.Paper)
+			renderThemePreviewCard(proj, "夜岩", config.ThemeNight, theme.Night)
+		})
+	})
+
+	settingsSection("字体", func() {
+		for i, entry := range fontEntries {
+			if i > 0 {
+				settingsDivider()
+			}
+			renderSettingEntryRow(proj, entry)
+		}
+	})
+}
+
+func renderSettingsSearchResults(proj *Projection) {
+	ui.Dynamic(func() {
+		rawQuery := strings.TrimSpace(proj.SettingsQuery.Get())
+		q := strings.ToLower(rawQuery)
+		var (
+			matchedSections []string
+			grouped         = make(map[string][]settingEntry)
+		)
+		for _, entry := range settingEntries() {
+			hay := strings.ToLower(entry.title + " " + entry.desc + " " + entry.keywords + " " + entry.section + " " + settingsCategoryTitle(entry.category))
+			if !strings.Contains(hay, q) {
+				continue
+			}
+			sec := settingsCategoryTitle(entry.category) + " › " + entry.section
+			if _, ok := grouped[sec]; !ok {
+				matchedSections = append(matchedSections, sec)
+			}
+			grouped[sec] = append(grouped[sec], entry)
+		}
+
+		var matchedKeys []shortcutEntry
+		for _, sc := range platformShortcuts() {
+			hay := strings.ToLower(sc.action + " " + sc.keys + " " + sc.group + " 快捷键 shortcut key")
+			if strings.Contains(hay, q) {
+				matchedKeys = append(matchedKeys, sc)
+			}
+		}
+
+		if len(matchedSections) == 0 && len(matchedKeys) == 0 {
+			ui.Box().Style(s.Width(s.Fill), s.Padding(12, 4)).Children(func() {
+				ui.Text(fmt.Sprintf("没有与「%s」匹配的设置项", rawQuery)).Style(
+					s.FontSize(theme.FontUIRegular),
+					s.TextColor(s.Palette.TextMuted),
+				)
+			})
+			return
+		}
+
+		for _, sec := range matchedSections {
+			rows := grouped[sec]
+			settingsSection(sec, func() {
+				for i, entry := range rows {
+					if i > 0 {
+						settingsDivider()
+					}
+					renderSettingEntryRow(proj, entry)
+				}
+			})
+		}
+
+		if len(matchedKeys) > 0 {
+			settingsSection("快捷键", func() {
+				for i, sc := range matchedKeys {
+					if i > 0 {
+						settingsDivider()
+					}
+					renderShortcutRow(sc)
+				}
+			})
+		}
+	})
+}
+
+func renderSettingEntryRow(proj *Projection, entry settingEntry) {
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.Padding(11, 14),
+		s.Gap(16),
+		s.Align(s.Center),
+		s.Justify(s.SpaceBetween),
+	).Children(func() {
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
+				ui.Text(entry.title).Style(
+					s.FontSize(theme.FontUIRegular),
+					s.TextColor(s.Palette.Text),
+				)
+				// 偏离默认值的设置项旁内联呈现「恢复默认」折返图标按钮（对齐 Winc title.rs）。
+				if entry.isModified != nil && entry.reset != nil {
+					ui.Show(func() bool { return entry.isModified(proj) }, func() {
+						ui.ButtonBase().
+							Label("恢复"+entry.title+"默认值").
+							Tooltip("恢复默认").
+							OnClick(func() { entry.reset(proj) }).
+							Style(
+								s.Width(20),
+								s.Height(20),
+								s.Radius(4),
+								s.Align(s.Center),
+								s.Justify(s.Center),
+								s.NoShrink(true),
+								s.TextColor(s.Palette.TextMuted),
+								s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Accent)),
+							).
+							Children(func() {
+								ui.Icon(theme.IconRotateCcw).Style(s.Width(12), s.Height(12))
+							})
+					})
+				}
+			})
+			if entry.desc != "" {
+				ui.Text(entry.desc).Style(
+					s.FontSize(theme.FontUISmall),
+					s.LineHeight(theme.LineUISmall),
+					s.TextColor(s.Palette.TextMuted),
+				)
+			}
+		})
+		if entry.control != nil {
+			entry.control(proj)
+		}
+	})
+}
+
+func renderAutoSaveSwitch(proj *Projection) {
+	sig := ui.NewSignal(proj.AutoSave.Peek())
+	ui.Watch(proj.AutoSave.Get, func(v, _ bool) {
+		sig.Set(v)
+	})
+	ui.Switch(sig, "").
+		Label("自动保存").
+		OnChange(func() {
+			proj.Ctrl.Dispatch(app.SetAutoSaveCmd{Enabled: sig.Peek()})
+		})
+}
+
+func renderFontSettingInput(
+	sig *ui.Signal[string],
+	placeholder string,
+	label string,
+	apply func(string),
+) {
+	draft := ui.NewSignal(sig.Peek())
+	ui.Watch(sig.Get, func(v, _ string) {
+		draft.Set(v)
+	})
+	ui.Row().Style(s.Gap(6), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+		ui.TextInput(draft).
+			Placeholder(placeholder).
+			OnSubmit(func() { apply(draft.Peek()) }).
+			Label(label).
+			Style(s.Width(156), s.Height(26))
+		settingsActionBtn("应用", func() { apply(draft.Peek()) })
+	})
+}
+
+func renderExtensionsPage(proj *Projection) {
+	manifests := proj.Ctrl.ExtRegistry().Manifests()
+	settingsSection("内置扩展清单", func() {
+		if len(manifests) == 0 {
+			ui.Box().Style(s.Padding(14, 14)).Children(func() {
+				ui.Text("当前为基础窗口与控制流阶段，Markdown、Typst、阅读标注、画板与数据库等内置扩展将在后续步骤按需接入，未启用时零占位").Style(
+					s.FontSize(theme.FontUIRegular),
+					s.LineHeight(theme.LineUIRegular),
+					s.TextColor(s.Palette.TextMuted),
+				)
+			})
+			return
+		}
+		for i, m := range manifests {
+			if i > 0 {
+				settingsDivider()
+			}
+			status := "已启用"
+			if !proj.Ctrl.ExtRegistry().IsEnabled(m.ID) {
+				status = "未启用"
+			}
+			if m.Core {
+				status += "（核心内置）"
+			}
+			renderSettingEntryRow(proj, settingEntry{
+				title: m.Name,
+				desc:  m.Description,
+				control: func(_ *Projection) {
+					ui.Text(status).Style(s.FontSize(theme.FontUISmall), s.TextColor(s.Palette.TextMuted), s.NoWrap(true))
+				},
+			})
+		}
+	})
+}
+
+func renderShortcutsPage(proj *Projection) {
+	ui.Dynamic(func() {
+		q := strings.ToLower(strings.TrimSpace(proj.ShortcutsQuery.Get()))
+		var groups []string
+		grouped := make(map[string][]shortcutEntry)
+		for _, sc := range platformShortcuts() {
+			if q != "" {
+				hay := strings.ToLower(sc.action + " " + sc.keys + " " + sc.group)
+				if !strings.Contains(hay, q) {
+					continue
+				}
+			}
+			if _, ok := grouped[sc.group]; !ok {
+				groups = append(groups, sc.group)
+			}
+			grouped[sc.group] = append(grouped[sc.group], sc)
+		}
+		if len(groups) == 0 {
+			ui.Box().Style(s.Width(s.Fill), s.Padding(12, 4)).Children(func() {
+				ui.Text("没有匹配的快捷键命令").Style(
+					s.FontSize(theme.FontUIRegular),
+					s.TextColor(s.Palette.TextMuted),
+				)
+			})
+			return
+		}
+		for _, g := range groups {
+			rows := grouped[g]
+			settingsSection(g, func() {
+				for i, sc := range rows {
+					if i > 0 {
+						settingsDivider()
+					}
+					renderShortcutRow(sc)
+				}
+			})
+		}
+	})
+}
+
+func renderShortcutRow(sc shortcutEntry) {
+	c := ui.Current()
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.Padding(10, 14),
+		s.Align(s.Center),
+		s.Justify(s.SpaceBetween),
+	).Children(func() {
+		ui.Text(sc.action).Style(s.FontSize(theme.FontUIRegular), s.TextColor(s.Palette.Text))
+		ui.Row().Style(s.Gap(4), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+			for _, capText := range sc.caps {
+				ui.Box().Style(
+					s.MinWidth(22),
+					s.Height(21),
+					s.Padding(0, 6),
+					s.Radius(5),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.Dynamic(func() s.Attr {
+						p := paletteOf(c)
+						return s.Of(
+							s.Background(p.Card),
+							s.BorderWidth(1),
+							s.BorderColor(p.Border),
+						)
+					}),
+				).Children(func() {
+					ui.Text(capText).Style(
+						s.FontSize(theme.FontUISmall),
+						s.TextColor(s.Palette.Text),
+						s.NoWrap(true),
+					)
+				})
+			}
+		})
+	})
+}
+
+func renderAboutPage() {
+	c := ui.Current()
+	// 居中产品头部（对齐 Winc about.rs）。
+	ui.Column().Style(
+		s.Width(s.Fill),
+		s.Align(s.Center),
+		s.Padding(14, 0, 10, 0),
+		s.Gap(8),
+	).Children(func() {
+		ui.Box().Style(
+			s.Width(52),
+			s.Height(52),
+			s.Radius(14),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Dynamic(func() s.Attr {
+				p := paletteOf(c)
+				return s.Of(s.Background(p.TabFill), s.BorderWidth(1), s.BorderColor(p.Separator))
+			}),
+		).Children(func() {
+			ui.Icon(theme.IconVault).Style(s.Width(26), s.Height(26), s.TextColor(s.Palette.Accent))
+		})
+		ui.Text("Cella").Style(s.FontSize(18), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+		ui.ButtonBase().
+			Label("复制版本信息").
+			Tooltip("点击复制版本信息").
+			OnClick(func() {
+				c.WriteClipboard("Cella 0.0.1 (Go 1.27.5 · MyGo 1.0)")
+				c.Toast("已复制版本信息")
+			}).
+			Style(
+				s.Padding(2, 8),
+				s.Radius(theme.RadiusRow),
+				s.TextColor(s.Palette.TextMuted),
+				s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
+			).
+			Children(func() {
+				ui.Text("版本 0.0.1").Style(s.FontSize(theme.FontUISmall))
+			})
+	})
+
+	settingsSection("设计理念", func() {
+		renderSettingEntryRow(nil, settingEntry{
+			title: "本地优先与开放文件",
+			desc:  "所有笔记、配置与工作区状态均以开放文本与标准 JSON 存储在本地知识库中，无云端绑定",
+		})
+		settingsDivider()
+		renderSettingEntryRow(nil, settingEntry{
+			title: "纯原生跨平台渲染",
+			desc:  "基于 Go 1.27 与 MyGo 1.0 原生窗口与细粒度信号构建，零 Electron 与 WebView 开销",
+		})
+	})
+}
+
+// renderThemePreviewCard 用目标主题真实色板绘制微缩双岛窗口（参考 Winc settings/themes.rs）。
+func renderThemePreviewCard(
+	proj *Projection,
+	name string,
+	mode config.ThemeMode,
+	sample theme.Palette,
+) {
+	c := ui.Current()
+	isSelected := func() bool {
+		return paletteOf(c).Card == sample.Card
+	}
+
+	ui.ButtonBase().
+		Label(name+"主题预览").
+		OnClick(func() {
+			proj.Ctrl.Dispatch(app.SetThemeCmd{Mode: mode})
+		}).
+		Style(
+			s.Direction(s.Vertical),
+			s.Align(s.Center),
+			s.Gap(6),
+			s.Padding(0),
+		).
+		Children(func() {
+			ui.Box().Style(
+				s.Padding(2),
+				s.Radius(theme.RadiusTab+2),
+				s.BorderWidth(2),
+				s.Dynamic(func() s.Attr {
+					p := paletteOf(c)
+					if isSelected() {
+						return s.BorderColor(p.Accent)
+					}
+					return s.BorderColor(s.Transparent)
+				}),
+			).Children(func() {
+				ui.Row().Style(
+					s.Width(144),
+					s.Height(82),
+					s.Padding(5),
+					s.Gap(5),
+					s.Radius(theme.RadiusRow),
+					s.Background(sample.Frame),
+					s.BorderWidth(1),
+					s.BorderColor(sample.PopupBorder),
+				).Children(func() {
+					ui.Column().Style(
+						s.Width(38),
+						s.Height(s.Fill),
+						s.Radius(3.5),
+						s.Background(sample.Card),
+						s.Padding(5, 4),
+						s.Gap(4),
+					).Children(func() {
+						ui.Row().Style(s.Gap(2.5), s.Padding(0, 0, 2, 0)).Children(func() {
+							for range 3 {
+								ui.Box().Style(s.Width(3.5), s.Height(3.5), s.Radius(1.75), s.Background(sample.TextDim))
+							}
+						})
+						ui.Box().Style(s.Width(20), s.Height(2.5), s.Radius(1), s.Background(sample.TextMuted))
+						ui.Box().Style(s.Width(s.Fill), s.Height(7), s.Radius(2), s.Background(sample.CurrentFile), s.Align(s.Center), s.Padding(0, 2.5)).Children(func() {
+							ui.Box().Style(s.Width(18), s.Height(2.5), s.Radius(1), s.Background(sample.Text))
+						})
+						ui.Box().Style(s.Width(22), s.Height(2.5), s.Radius(1), s.Background(sample.TextMuted))
+					})
+
+					ui.Column().Style(
+						s.Grow(1),
+						s.Height(s.Fill),
+						s.Radius(3.5),
+						s.Background(sample.Card),
+						s.Padding(5, 6),
+						s.Gap(6),
+					).Children(func() {
+						ui.Box().Style(
+							s.Width(36),
+							s.Height(8),
+							s.Radius(2.5),
+							s.Background(sample.TabFill),
+							s.Align(s.Center),
+							s.Padding(0, 4),
+						).Children(func() {
+							ui.Box().Style(s.Width(20), s.Height(2.5), s.Radius(1), s.Background(sample.Text))
+						})
+						ui.Column().Style(s.Gap(4), s.Padding(2, 5, 0, 5)).Children(func() {
+							ui.Box().Style(s.Width(36), s.Height(3.5), s.Radius(1.5), s.Background(sample.Text))
+							ui.Box().Style(s.Width(64), s.Height(2.5), s.Radius(1), s.Background(sample.TextMuted))
+							ui.Box().Style(s.Width(56), s.Height(2.5), s.Radius(1), s.Background(sample.TextMuted))
+							ui.Box().Style(s.Width(40), s.Height(2.5), s.Radius(1), s.Background(sample.Accent))
+						})
+					})
+				})
+			})
+
+			ui.Text(name).Style(
+				s.FontSize(theme.FontUISmall),
+				s.Dynamic(func() s.Attr {
+					p := paletteOf(c)
+					if isSelected() {
+						return s.Of(s.TextColor(p.Text), s.FontWeight(s.Medium))
+					}
+					return s.TextColor(p.TextMuted)
+				}),
+			)
+		})
+}
+
+// renderSegmentedControl 基于 MyGo 原生 SegmentedBase 实现带键盘方向键、无障碍单选组与柔和浮起态的分段控件。
+func renderSegmentedControl(label string, labels []string, initial int, current func() int, onSelect func(int)) {
+	c := ui.Current()
+	selected := ui.NewSignal(initial)
+	ui.Watch(current, func(v, _ int) {
+		selected.Set(v)
+	})
+
+	seg := ui.SegmentedBase(selected)
+	seg.Group.
+		Label(label).
+		OnChange(func() {
+			onSelect(selected.Peek())
+		}).
+		Style(
+			s.Padding(2),
+			s.Gap(2),
+			s.Radius(theme.RadiusTab),
+			s.NoShrink(true),
+			s.Dynamic(func() s.Attr {
+				return s.Background(paletteOf(c).SegmentTrack)
+			}),
+		).
+		Children(func() {
+			for i, optLabel := range labels {
+				seg.Segment().
+					Label(optLabel).
+					Style(
+						s.Height(24),
+						s.Padding(0, 10),
+						s.Radius(theme.RadiusRow),
+						s.FontSize(theme.FontUISmall),
+						s.NoWrap(true),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.Hover(s.Background(s.Palette.SurfaceHover)),
+						s.Dynamic(func() s.Attr {
+							p := paletteOf(c)
+							if selected.Get() == i {
+								return s.Of(
+									s.Background(p.SegmentRaised),
+									s.BorderWidth(1),
+									s.BorderColor(p.SegmentEdge),
+									s.TextColor(p.Text),
+									s.FontWeight(s.Medium),
+									s.Hover(s.Background(p.SegmentRaised)),
+								)
+							}
+							return s.Of(
+								s.BorderWidth(1),
+								s.BorderColor(s.Transparent),
+								s.TextColor(p.TextMuted),
+							)
+						}),
+					).
+					Children(func() {
+						ui.Text(optLabel)
+					})
+			}
+		})
+}
+
+func settingsSection(title string, content func()) {
+	c := ui.Current()
+	ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+		if title != "" {
+			ui.Text(title).Style(
+				s.FontSize(theme.FontUISmall),
+				s.TextColor(s.Palette.TextMuted),
+				s.Padding(0, 0, 0, 2),
+			)
+		}
+		ui.Column().Style(
+			s.Width(s.Fill),
+			s.Radius(theme.RadiusCard),
+			s.Dynamic(func() s.Attr {
+				return s.Background(paletteOf(c).GroupBg)
+			}),
+		).Children(content)
+	})
+}
+
+func settingsDivider() {
+	c := ui.Current()
+	ui.Box().Style(s.Width(s.Fill), s.Padding(0, 14)).Children(func() {
+		ui.Box().Style(
+			s.Width(s.Fill),
+			s.Height(1),
+			s.Dynamic(func() s.Attr {
+				return s.Background(paletteOf(c).Separator)
+			}),
+		)
+	})
+}
+
+func settingsActionBtn(label string, onClick func()) {
+	c := ui.Current()
+	ui.ButtonBase().
+		Label(label).
+		OnClick(onClick).
+		Style(
+			s.Height(26),
+			s.Padding(0, 10),
+			s.Radius(theme.RadiusRow),
+			s.TextColor(s.Palette.Text),
+			s.FontSize(theme.FontUISmall),
+			s.NoWrap(true),
+			s.Hover(s.Background(s.Palette.SurfaceHover)),
+			s.Pressed(s.Background(s.Palette.SurfacePressed)),
+			s.Dynamic(func() s.Attr {
+				p := paletteOf(c)
+				return s.Of(s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border))
+			}),
+		).
+		Children(func() {
+			ui.Text(label)
+		})
+}
