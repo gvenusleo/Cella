@@ -20,6 +20,14 @@ type pickerMatch struct {
 	Score   int
 }
 
+func pickerMaxHeight(winH float32) float32 {
+	maxH := float32(420)
+	if winH > 0 {
+		maxH = min(maxH, max(180, winH-theme.OverlayEdgeMargin*2))
+	}
+	return maxH
+}
+
 // renderQuickOpenPicker 渲染 Winc 风格的 ⌘P 快速打开浮层（居中偏上 560 DIP 卡片，键盘驱动）。
 func renderQuickOpenPicker(proj *Projection, winSize ui.Reader[ui.Size]) {
 	c := ui.Current()
@@ -30,13 +38,60 @@ func renderQuickOpenPicker(proj *Projection, winSize ui.Reader[ui.Size]) {
 		return collectPickerMatches(roots, query)
 	}, slices.Equal)
 
-	ui.Watch(proj.PickerQuery.Get, func(_, _ string) {
-		proj.PickerSelected.Set(0)
-	})
+	// 以 selectedPath 作为唯一选中真源，避免键盘下标与 ui.List 指针选中双状态分叉。
+	selectedPath := ui.NewSignal("")
+	var pickerList *ui.ListElement[pickerMatch, string]
 
-	ui.Watch(proj.PickerOpen.Get, func(open, _ bool) {
-		if open {
-			proj.PickerSelected.Set(0)
+	selectedIndex := func(list []pickerMatch) int {
+		cur := selectedPath.Peek()
+		if cur == "" {
+			return -1
+		}
+		return slices.IndexFunc(list, func(it pickerMatch) bool { return it.DocPath == cur })
+	}
+
+	syncPickerSelection := func(idx int, scroll bool) {
+		list := matches.Peek()
+		if len(list) == 0 {
+			selectedPath.Set("")
+			return
+		}
+		if idx < 0 || idx >= len(list) {
+			idx = 0
+		}
+		selectedPath.Set(list[idx].DocPath)
+		if scroll && pickerList != nil {
+			pickerList.ScrollTo(idx, 0)
+		}
+	}
+
+	type pickerWatchKey struct {
+		open  bool
+		query string
+		count int
+		hash  uint64
+	}
+	ui.Watch(func() pickerWatchKey {
+		open := proj.PickerOpen.Get()
+		query := proj.PickerQuery.Get()
+		list := matches.Get()
+		var h uint64 = 14695981039346656037
+		for _, it := range list {
+			for i := range len(it.DocPath) {
+				h ^= uint64(it.DocPath[i])
+				h *= 1099511628211
+			}
+			h ^= 0xff
+			h *= 1099511628211
+		}
+		return pickerWatchKey{open: open, query: query, count: len(list), hash: h}
+	}, func(cur, prev pickerWatchKey) {
+		if !cur.open {
+			return
+		}
+		// 刚打开或查询词变化时复位至首项；仅文件树变动时优先保留原选中项，原项消失则回落至首项。
+		if !prev.open || cur.query != prev.query || selectedIndex(matches.Peek()) < 0 {
+			syncPickerSelection(0, true)
 		}
 	})
 
@@ -48,13 +103,10 @@ func renderQuickOpenPicker(proj *Projection, winSize ui.Reader[ui.Size]) {
 			s.Dynamic(func() s.Attr {
 				ws := winSize.Get()
 				w := theme.PickerMaxW
-				maxH := float32(420)
+				maxH := pickerMaxHeight(ws.Height)
 				var lift float32
 				if ws.Width > 0 {
 					w = min(w, max(280, ws.Width-theme.OverlayEdgeMargin*2))
-				}
-				if ws.Height > 0 {
-					maxH = min(maxH, max(180, ws.Height-theme.OverlayEdgeMargin*2))
 				}
 				if ws.Height > 440 {
 					lift = min(220, (ws.Height-440)*0.65)
@@ -95,11 +147,15 @@ func renderQuickOpenPicker(proj *Projection, winSize ui.Reader[ui.Size]) {
 					Placeholder("输入笔记名称或路径快速打开…").
 					OnSubmit(func() {
 						list := matches.Peek()
-						idx := proj.PickerSelected.Peek()
-						if idx >= 0 && idx < len(list) {
-							proj.PickerOpen.Set(false)
-							proj.Ctrl.Dispatch(app.OpenDocCmd{DocPath: list[idx].DocPath})
+						if len(list) == 0 {
+							return
 						}
+						idx := selectedIndex(list)
+						if idx < 0 {
+							idx = 0
+						}
+						proj.PickerOpen.Set(false)
+						proj.Ctrl.Dispatch(app.OpenDocCmd{DocPath: list[idx].DocPath})
 					}).
 					Label("快速打开搜索").
 					FocusRing(false).
@@ -115,11 +171,20 @@ func renderQuickOpenPicker(proj *Projection, winSize ui.Reader[ui.Size]) {
 						}
 						switch ev.Key {
 						case ui.KeyDown:
-							proj.PickerSelected.Set((proj.PickerSelected.Peek() + 1) % len(list))
+							idx := selectedIndex(list)
+							next := 0
+							if idx >= 0 {
+								next = (idx + 1) % len(list)
+							}
+							syncPickerSelection(next, true)
 							return true
 						case ui.KeyUp:
-							cur := proj.PickerSelected.Peek()
-							proj.PickerSelected.Set((cur - 1 + len(list)) % len(list))
+							idx := selectedIndex(list)
+							next := len(list) - 1
+							if idx >= 0 {
+								next = (idx - 1 + len(list)) % len(list)
+							}
+							syncPickerSelection(next, true)
 							return true
 						}
 						return false
@@ -141,68 +206,76 @@ func renderQuickOpenPicker(proj *Projection, winSize ui.Reader[ui.Size]) {
 				)
 			})
 
-			// 匹配列表（最大展示 10 条，滚轮可滚，行高 32 DIP）。
-			ui.ScrollView().Style(
-				s.Width(s.Fill),
-				s.MaxHeight(340),
-				s.Padding(6, 6),
-			).Children(func() {
-				ui.Show(func() bool { return len(matches.Get()) > 0 }, func() {
-					ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
-						ui.Dynamic(func() {
-							list := matches.Get()
-							for idx, item := range list {
-								ui.ButtonBase().
-									Label(item.DocPath).
-									OnClick(func() {
-										proj.PickerOpen.Set(false)
-										proj.Ctrl.Dispatch(app.OpenDocCmd{DocPath: item.DocPath})
-									}).
-									Style(
-										s.Width(s.Fill),
-										s.Height(30),
-										s.Padding(0, 10),
-										s.Gap(8),
-										s.Radius(theme.RadiusRow),
-										s.Align(s.Center),
-										s.Justify(s.SpaceBetween),
-										s.Hover(s.Background(s.Palette.SurfaceHover)),
-										s.Dynamic(func() s.Attr {
-											p := paletteOf(c)
-											if proj.PickerSelected.Get() == idx {
-												return s.Of(s.Background(p.Selected), s.Hover(s.Background(p.Selected)))
-											}
-											return s.Attr{}
-										}),
-									).
-									Children(func() {
-										ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Grow(1), s.MinWidth(0)).Children(func() {
-											renderFileKindIcon(item.Name, 13)
-											ui.Text(item.Name).Style(
-												s.FontSize(theme.FontUIRegular),
-												s.TextColor(s.Palette.Text),
-												s.SingleLine(true),
-											)
-										})
-										if item.Dir != "" {
-											ui.Text(item.Dir).Style(
-												s.FontSize(theme.FontUISmall),
-												s.TextColor(s.Palette.TextMuted),
-												s.SingleLine(true),
-												s.NoShrink(true),
-											)
-										}
-									})
+			// 匹配列表采用 MyGo 原生 ui.List 虚拟列表：键盘上下移动自动 ScrollTo 跟随，避免每次打字整批重建。
+			ui.Show(func() bool { return len(matches.Get()) > 0 }, func() {
+				pickerList = ui.List(
+					matches,
+					func(it pickerMatch) string { return it.DocPath },
+					func(it pickerMatch, r ui.ListRow) {
+						r.Element().OnClick(func() {
+							proj.PickerOpen.Set(false)
+							proj.Ctrl.Dispatch(app.OpenDocCmd{DocPath: it.DocPath})
+						})
+						ui.Row().Style(
+							s.Width(s.Fill),
+							s.Height(30),
+							s.Padding(0, 10),
+							s.Gap(8),
+							s.Radius(theme.RadiusRow),
+							s.Align(s.Center),
+							s.Justify(s.SpaceBetween),
+							s.Hover(s.Background(s.Palette.SurfaceHover)),
+							s.Dynamic(func() s.Attr {
+								p := paletteOf(c)
+								if r.Selected() {
+									return s.Of(s.Background(p.Selected), s.Hover(s.Background(p.Selected)))
+								}
+								return s.Attr{}
+							}),
+						).Children(func() {
+							ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Grow(1), s.MinWidth(0)).Children(func() {
+								renderFileKindIcon(it.Name, 13)
+								ui.Text(it.Name).Style(
+									s.FontSize(theme.FontUIRegular),
+									s.TextColor(s.Palette.Text),
+									s.SingleLine(true),
+								)
+							})
+							if it.Dir != "" {
+								ui.Text(it.Dir).Style(
+									s.FontSize(theme.FontUISmall),
+									s.TextColor(s.Palette.TextMuted),
+									s.SingleLine(true),
+									s.NoShrink(true),
+								)
 							}
 						})
-					})
-				}, func() {
-					ui.Box().Style(s.Width(s.Fill), s.Padding(18, 12), s.Align(s.Center)).Children(func() {
-						ui.Text("未找到匹配的笔记").Style(
-							s.FontSize(theme.FontUIRegular),
-							s.TextColor(s.Palette.TextMuted),
-						)
-					})
+					},
+				).
+					KeepFocus().
+					Select(selectedPath).
+					RowHeight(32).
+					RowStyle(s.Padding(1, 6)).
+					RowLabel(func(it pickerMatch) string { return it.DocPath })
+				pickerList.SelectionColor(s.Transparent)
+				pickerList.Label("快速打开匹配列表").
+					FocusRing(false).
+					Style(
+						s.Width(s.Fill),
+						s.Padding(5, 0),
+						s.Dynamic(func() s.Attr {
+							maxListH := min(float32(340), max(float32(96), pickerMaxHeight(winSize.Get().Height)-40))
+							h := min(maxListH, float32(len(matches.Get()))*32+10)
+							return s.Height(h)
+						}),
+					)
+			}, func() {
+				pickerList = nil
+				ui.Box().Style(s.Width(s.Fill), s.Padding(18, 12), s.Align(s.Center)).Children(func() {
+					ui.Text("未找到匹配的笔记").Style(
+						s.FontSize(theme.FontUIRegular),
+						s.TextColor(s.Palette.TextMuted),
+					)
 				})
 			})
 		})
@@ -359,27 +432,19 @@ func renderNewFolderDialog(proj *Projection, winSize ui.Reader[ui.Size]) {
 }
 
 func dialogSoftBtn(label string, onClick func()) {
-	c := ui.Current()
-	ui.ButtonBase().
-		Label(label).
+	ui.Button(label).
 		OnClick(onClick).
 		Style(
 			s.Height(28),
 			s.MinWidth(68),
 			s.Padding(0, 14),
 			s.Radius(theme.RadiusRow),
-			s.TextColor(s.Palette.Text),
 			s.FontSize(theme.FontUIRegular),
-			s.Hover(s.Background(s.Palette.SurfacePressed)),
-			s.Dynamic(func() s.Attr {
-				return s.Background(paletteOf(c).Hover)
-			}),
-		).
-		Children(func() { ui.Text(label) })
+		)
 }
 
 func dialogPrimaryBtn(text, label string, onClick func()) {
-	ui.ButtonBase().
+	ui.PrimaryButton(text).
 		Label(label).
 		OnClick(onClick).
 		Style(
@@ -387,13 +452,8 @@ func dialogPrimaryBtn(text, label string, onClick func()) {
 			s.MinWidth(68),
 			s.Padding(0, 14),
 			s.Radius(theme.RadiusRow),
-			s.Background(s.Palette.Accent),
-			s.TextColor(s.Palette.AccentText),
 			s.FontSize(theme.FontUIRegular),
-			s.Hover(s.Background(s.Palette.AccentHover)),
-			s.Pressed(s.Background(s.Palette.AccentPressed)),
-		).
-		Children(func() { ui.Text(text) })
+		)
 }
 
 func submitNewFolder(proj *Projection) {

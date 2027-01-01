@@ -1,10 +1,7 @@
 package theme
 
 import (
-	"hash/fnv"
-	"strings"
 	"time"
-	"unicode"
 
 	"cella/internal/core/config"
 	s "github.com/egoist/mygo/style"
@@ -65,37 +62,10 @@ type Palette struct {
 	AlertImportant    s.Color
 	AlertWarning      s.Color
 	AlertCaution      s.Color
-	Badges            [10][2]s.Color
 }
 
 // PaletteKey 将 Cella Palette 挂载到 *ui.Theme，便于自绘与嵌套组件统一读取。
 var PaletteKey = ui.NewThemeKey[Palette]()
-
-var badgesLight = [10][2]s.Color{
-	{s.Hex("#D9475D"), s.Hex("#FFFFFF")},
-	{s.Hex("#DE7333"), s.Hex("#FFFFFF")},
-	{s.Hex("#B98618"), s.Hex("#FFFFFF")},
-	{s.Hex("#3E9C58"), s.Hex("#FFFFFF")},
-	{s.Hex("#1F948C"), s.Hex("#FFFFFF")},
-	{s.Hex("#2E86C7"), s.Hex("#FFFFFF")},
-	{s.Hex("#4767DB"), s.Hex("#FFFFFF")},
-	{s.Hex("#8454D4"), s.Hex("#FFFFFF")},
-	{s.Hex("#C14596"), s.Hex("#FFFFFF")},
-	{s.Hex("#637189"), s.Hex("#FFFFFF")},
-}
-
-var badgesDark = [10][2]s.Color{
-	{s.Hex("#F2949F"), s.Hex("#1A1B1F")},
-	{s.Hex("#F5B07E"), s.Hex("#1A1B1F")},
-	{s.Hex("#EBCB72"), s.Hex("#1A1B1F")},
-	{s.Hex("#9AD3A2"), s.Hex("#1A1B1F")},
-	{s.Hex("#7DD3CB"), s.Hex("#1A1B1F")},
-	{s.Hex("#86C5EE"), s.Hex("#1A1B1F")},
-	{s.Hex("#9FB4F7"), s.Hex("#1A1B1F")},
-	{s.Hex("#C4A8F2"), s.Hex("#1A1B1F")},
-	{s.Hex("#EBA0D2"), s.Hex("#1A1B1F")},
-	{s.Hex("#B6BFCC"), s.Hex("#1A1B1F")},
-}
 
 var (
 	// Day 是默认浅色主题「晴昼」。
@@ -175,40 +145,6 @@ func Of(t *ui.Theme) Palette {
 		}
 	}
 	return Day
-}
-
-// VaultBadge 根据知识库名称生成稳定的 20×20 首字母圆角徽章文本与主题适配配色。
-func (p Palette) VaultBadge(name string) (initials string, bg, fg s.Color) {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(strings.ToLower(strings.TrimSpace(name))))
-	pair := p.Badges[int(h.Sum32())%len(p.Badges)]
-	return vaultInitials(name), pair[0], pair[1]
-}
-
-func vaultInitials(name string) string {
-	var b strings.Builder
-	cells := 0
-	for _, r := range strings.TrimSpace(name) {
-		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
-			continue
-		}
-		w := 1
-		if r > 0x7F {
-			w = 2
-		}
-		if cells+w > 2 {
-			break
-		}
-		b.WriteRune(unicode.ToUpper(r))
-		cells += w
-		if cells >= 2 {
-			break
-		}
-	}
-	if b.Len() == 0 {
-		return "C"
-	}
-	return b.String()
 }
 
 // ToUITheme 将 Cella Palette 映射为 MyGo 1.0 *ui.Theme 并挂载完整 Palette。
@@ -293,7 +229,6 @@ func derivePalette(p Palette) Palette {
 		p.AlertImportant = s.Hex("#8250DF")
 		p.AlertWarning = s.Hex("#9A6700")
 		p.AlertCaution = s.Hex("#D1242F")
-		p.Badges = badgesLight
 		return p
 	}
 
@@ -332,6 +267,5 @@ func derivePalette(p Palette) Palette {
 	p.AlertImportant = s.Hex("#AB7DF8")
 	p.AlertWarning = s.Hex("#D29922")
 	p.AlertCaution = s.Hex("#F85149")
-	p.Badges = badgesDark
 	return p
 }

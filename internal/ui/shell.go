@@ -1,13 +1,21 @@
 package ui
 
 import (
+	"math"
 	"path/filepath"
+	"time"
 
 	"cella/internal/app"
 	"cella/internal/core/config"
 	"cella/internal/ui/theme"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+)
+
+const (
+	// 对齐 Winc SIDEBAR_ANIMATION（200ms 三次缓出）与键盘步进。
+	sidebarAnimDuration = 200 * time.Millisecond
+	sidebarKeyStep      = float32(10)
 )
 
 // bindWindowTheme 将当前窗口的 MyGo 根主题与 Vault 配色及系统深浅外观绑定。
@@ -47,6 +55,7 @@ func NewShell(proj *Projection) func() {
 		bindWindowTheme(c, proj)
 
 		// 窄窗下自动收敛侧栏显示，优先保障内容区不低于 CONTENT_MIN（docs/ui.md §2.3）。
+		// 以最小侧栏宽而非已保存宽判别，避免大屏保存较宽侧栏后缩窄窗口被锁死收起。
 		effectiveSidebarOpen := ui.NewMemo(func() bool {
 			if !proj.VaultOpen.Get() || !proj.SidebarOpen.Get() {
 				return false
@@ -55,8 +64,15 @@ func NewShell(proj *Projection) func() {
 			if w <= 0 {
 				return true
 			}
-			need := proj.SidebarWidth.Get() + theme.ContentMin + theme.IslandMargin*2 + theme.IslandGap
+			need := minSidebarWidth(titleBar.Get()) + theme.ContentMin + theme.IslandMargin*2 + theme.IslandGap
 			return w >= need
+		})
+
+		// 侧栏收起或因窄窗折叠时立即关闭锚定在侧栏上的浮层，避免滑移途中悬空或在重开时复活。
+		ui.Watch(effectiveSidebarOpen.Get, func(open, _ bool) {
+			if !open {
+				proj.DismissSidebarPopups()
+			}
 		})
 
 		registerWindowShortcuts(proj)
@@ -67,7 +83,7 @@ func NewShell(proj *Projection) func() {
 			s.Background(s.Palette.Background),
 		).Children(func() {
 			ui.Show(proj.VaultOpen, func() {
-				renderWorkspaceShell(proj, titleBar, winSize, effectiveSidebarOpen)
+				renderWorkspaceShell(proj, winSize, titleBar, effectiveSidebarOpen)
 			}, func() {
 				renderOnboarding(proj, titleBar)
 			})
@@ -81,6 +97,7 @@ func NewShell(proj *Projection) func() {
 }
 
 func openSettingsWindow(proj *Projection, tab string) {
+	proj.DismissSidebarPopups()
 	proj.Ctrl.Dispatch(app.SetSettingsOpenCmd{Open: true, Tab: tab})
 	if proj.Actions.OpenSettingsWindow != nil {
 		proj.Actions.OpenSettingsWindow(tab)
@@ -103,12 +120,14 @@ func registerWindowShortcuts(proj *Projection) {
 	})
 	ui.Shortcut(ui.Cmd, ui.KeyP, func() {
 		if proj.VaultOpen.Peek() {
+			proj.DismissSidebarPopups()
 			proj.PickerQuery.Set("")
 			proj.PickerOpen.Set(true)
 		}
 	})
 	ui.Shortcut(ui.Cmd, ui.KeyN, func() {
 		if proj.VaultOpen.Peek() {
+			proj.DismissSidebarPopups()
 			next := proj.Ctrl.NextAvailableNotePath("")
 			proj.Ctrl.Dispatch(app.CreateDocCmd{DocPath: next})
 		}
@@ -188,19 +207,126 @@ func cycleTab(proj *Projection, delta int) {
 	})
 }
 
+// minSidebarWidth 计算当前窗口系统标题栏布局下侧栏的最小安全宽度，
+// 保障 Linux 等左侧系统按钮较宽桌面下固定侧栏按钮与顶栏右侧「过滤/更多」按钮（62 DIP）不重叠；
+// macOS（tb.Left=78）与 Windows（tb.Left=0）下精确等于 theme.SidebarMin（180 DIP）。
+func minSidebarWidth(tb ui.TitleBar) float32 {
+	const rightActionsW = float32(26 + 2 + 26 + 8)
+	const minGap = float32(6)
+	need := sidebarButtonLeft(tb) + theme.SidebarBtnSize + minGap + rightActionsW - theme.IslandMargin
+	return max(theme.SidebarMin, float32(math.Ceil(float64(need))))
+}
+
+func maxSidebarWidth(winW, minW float32) float32 {
+	maxW := max(minW, theme.SidebarMax)
+	if winW > 0 {
+		// 向下取整防止分数 DIP 窗宽下四舍五入后超出可用余量。
+		avail := float32(math.Floor(float64(winW - theme.ContentMin - theme.IslandMargin*2 - theme.IslandGap)))
+		if avail < maxW {
+			maxW = max(minW, avail)
+		}
+	}
+	return maxW
+}
+
 func renderWorkspaceShell(
 	proj *Projection,
-	titleBar ui.Reader[ui.TitleBar],
 	winSize ui.Reader[ui.Size],
+	titleBar ui.Reader[ui.TitleBar],
 	effectiveSidebarOpen *ui.Memo[bool],
 ) {
-	// 顶层相对容器承载齐平双岛与左上角绝对定位的固定侧栏按钮。
+	c := ui.Current()
+	clampedW := ui.NewMemo(func() float32 {
+		minW := minSidebarWidth(titleBar.Get())
+		maxW := maxSidebarWidth(winSize.Get().Width, minW)
+		return min(max(proj.SidebarWidth.Get(), minW), maxW)
+	})
+
+	// 记录收起前瞬间的侧栏展示宽度，保证拖窄触发自动收起并还原保存宽度时，正在进行的关闭动画仍从当前宽度顺滑滑出。
+	lastOpenW := clampedW.Peek()
+	ui.Watch(func() float32 {
+		if effectiveSidebarOpen.Get() {
+			return clampedW.Get()
+		}
+		return -1
+	}, func(w, _ float32) {
+		if w > 0 {
+			lastOpenW = w
+		}
+	})
+
+	slideW := ui.NewMemo(func() float32 {
+		if effectiveSidebarOpen.Get() {
+			return clampedW.Get()
+		}
+		return lastOpenW
+	})
+
+	// 对齐 Winc 侧栏动效：200ms 三次缓出，支持中途打断反向、系统 ReduceMotion 与测试 DisableAnimations。
+	shown := ui.AnimateTo(func() float32 {
+		if effectiveSidebarOpen.Get() {
+			return 1
+		}
+		return 0
+	}, ui.Animation{Duration: sidebarAnimDuration, Ease: ui.EaseOut})
+
+	slotW := ui.NewMemo(func() float32 {
+		fullW := float32(math.Round(float64(slideW.Get())))
+		return float32(math.Round(float64((fullW + theme.IslandGap) * shown.Get())))
+	})
+
+	sidebarHidden := ui.NewMemo(func() bool {
+		return !effectiveSidebarOpen.Get() && shown.Settled()
+	})
+
+	dragging := ui.NewSignal(false)
+	splitterHidden := ui.NewMemo(func() bool {
+		// 拖拽途中保持热区挂载以维持指针捕获，使拖入自动收起阈值后未松手前仍可拖回重开（对齐 Winc）。
+		if dragging.Get() {
+			return false
+		}
+		return !effectiveSidebarOpen.Get() || !shown.Settled()
+	})
+
+	var (
+		dragStartX      float32
+		dragStartW      float32
+		collapsedByDrag bool
+	)
+
+	cancelDrag := func() {
+		if !dragging.Peek() {
+			return
+		}
+		dragging.Set(false)
+		if collapsedByDrag {
+			collapsedByDrag = false
+			if dragStartW != proj.SidebarWidth.Peek() {
+				proj.Ctrl.Dispatch(app.SetSidebarWidthCmd{Width: dragStartW})
+			}
+		}
+	}
+
+	// 拖拽途中若经由 ⌘\ 或固定按钮外部切换侧栏（此时 open 与 !collapsedByDrag 相反），
+	// 或窗口失活，及时终止拖拽状态防残留隐形热区。
+	ui.Watch(proj.SidebarOpen.Get, func(open, _ bool) {
+		if dragging.Peek() && open == collapsedByDrag {
+			cancelDrag()
+		}
+	})
+	ui.Watch(c.WindowActive().Get, func(active, _ bool) {
+		if !active {
+			cancelDrag()
+		}
+	})
+
+	// 顶层相对容器承载齐平双岛、隐形分隔热区与左上角绝对定位的固定侧栏按钮。
 	ui.Box().Style(
 		s.Width(s.Fill),
 		s.Height(s.Fill),
 		s.Position(s.Relative),
 	).Children(func() {
-		// 固定侧栏收放按钮：无论侧栏展开或收起，位置始终纹丝不动，垂直居中于 40 DIP 顶栏带。
+		// 固定侧栏收放按钮：无论侧栏展开、收起或动画途中，位置始终纹丝不动，垂直居中于 40 DIP 顶栏带。
 		sidebarBtnHovered := ui.NewSignal(false)
 		ui.ButtonBase().
 			Label("切换侧栏").
@@ -236,92 +362,136 @@ func renderWorkspaceShell(
 				})
 			})
 
-		// 悬浮双岛主体：四周 6 DIP 窗框底色，两岛顶底严丝合缝，中间 6 DIP 间隙为可拖动调整宽度的分隔热区。
+		// 悬浮双岛主体：侧栏保持完整内部宽度整体左滑裁切，不挤压文字；内容岛随槽宽同步舒展。
 		ui.Row().Style(
 			s.Width(s.Fill),
 			s.Height(s.Fill),
 			s.Padding(theme.IslandMargin),
-			s.Align(s.Stretch),
+			s.Overflow(s.Clip),
 		).Children(func() {
-			ui.Show(effectiveSidebarOpen, func() {
-				renderSidebarIsland(proj)
-				renderSidebarSplitter(proj, winSize)
+			ui.Box().Style(
+				s.Height(s.Fill),
+				s.NoShrink(true),
+				s.Overflow(s.Clip),
+				s.Position(s.Relative),
+				s.Dynamic(func() s.Attr {
+					return s.Width(slotW.Get())
+				}),
+			).Children(func() {
+				ui.Box().
+					Hidden(sidebarHidden).
+					Style(
+						s.Position(s.Absolute),
+						s.Top(0),
+						s.Bottom(0),
+						s.Dynamic(func() s.Attr {
+							fullW := float32(math.Round(float64(slideW.Get())))
+							x := slotW.Get() - (fullW + theme.IslandGap)
+							return s.Of(s.Width(fullW), s.Left(x))
+						}),
+					).
+					Children(func() {
+						renderSidebarIsland(proj, effectiveSidebarOpen)
+					})
 			})
-			renderContentIsland(proj, titleBar, effectiveSidebarOpen)
+
+			renderContentIsland(proj, titleBar, slotW)
 		})
-	})
-}
 
-// renderSidebarSplitter 将侧栏岛与内容岛之间 6 DIP 间隙渲染为可拖动分隔热区（docs/ui.md §5.1）。
-func renderSidebarSplitter(proj *Projection, winSize ui.Reader[ui.Size]) {
-	c := ui.Current()
-	dragging := ui.NewSignal(false)
-	var startX, startW float32
-
-	ui.Box().
-		Group().
-		Label("调整侧栏宽度").
-		OnPointer(func(ev ui.PointerEvent) {
-			switch ev.Kind {
-			case ui.PointerPress:
+		// 6 DIP 隐形分隔热区（对齐 Winc）：悬停与拖动仅切水平缩放光标，不绘制竖线；
+		// 双击复位 248 DIP（theme.SidebarDefault），向左拖过最小宽度一半自动收起并在松手后恢复拖拽前宽度，
+		// 未松手前拖回阈值以上则平滑重开。
+		ui.Box().
+			Hidden(splitterHidden).
+			Focusable().
+			Role(ui.RoleSplitter).
+			Label("调整侧栏宽度").
+			OnFocus(func(focused bool) {
+				if !focused {
+					cancelDrag()
+				}
+			}).
+			OnKey(func(ev ui.KeyEvent) bool {
+				if ev.Mods != 0 {
+					return false
+				}
+				var delta float32
+				switch ev.Key {
+				case ui.KeyLeft:
+					delta = -sidebarKeyStep
+				case ui.KeyRight:
+					delta = sidebarKeyStep
+				default:
+					return false
+				}
+				minW := minSidebarWidth(titleBar.Peek())
+				maxW := maxSidebarWidth(winSize.Peek().Width, minW)
+				nextW := min(max(clampedW.Peek()+delta, minW), maxW)
+				if nextW != proj.SidebarWidth.Peek() {
+					proj.Ctrl.Dispatch(app.SetSidebarWidthCmd{Width: nextW})
+				}
+				return true
+			}).
+			OnPointer(func(ev ui.PointerEvent) {
 				if ev.Button != 0 {
+					if ev.Kind == ui.PointerPress {
+						cancelDrag()
+					}
 					return
 				}
-				if ev.Clicks == 2 {
-					dragging.Set(false)
-					proj.Ctrl.Dispatch(app.SetSidebarWidthCmd{Width: theme.SidebarDefault})
-					return
+				switch ev.Kind {
+				case ui.PointerPress:
+					if ev.Clicks == 2 {
+						proj.Ctrl.Dispatch(app.SetSidebarWidthCmd{Width: theme.SidebarDefault})
+						return
+					}
+					dragStartX = ev.Window.X
+					dragStartW = clampedW.Peek()
+					collapsedByDrag = false
+					dragging.Set(true)
+				case ui.PointerMove:
+					if !dragging.Peek() {
+						return
+					}
+					minW := minSidebarWidth(titleBar.Peek())
+					rawW := dragStartW + (ev.Window.X - dragStartX)
+					if rawW < minW/2 {
+						if !collapsedByDrag {
+							collapsedByDrag = true
+							if proj.SidebarOpen.Peek() {
+								proj.Ctrl.Dispatch(app.ToggleSidebarCmd{})
+							}
+						}
+						return
+					}
+					if collapsedByDrag {
+						collapsedByDrag = false
+						if !proj.SidebarOpen.Peek() {
+							proj.Ctrl.Dispatch(app.ToggleSidebarCmd{})
+						}
+					}
+					maxW := maxSidebarWidth(winSize.Peek().Width, minW)
+					nextW := float32(math.Round(float64(min(max(rawW, minW), maxW))))
+					if nextW != proj.SidebarWidth.Peek() {
+						proj.Ctrl.Dispatch(app.SetSidebarWidthCmd{Width: nextW})
+					}
+				case ui.PointerRelease, ui.PointerCancel:
+					cancelDrag()
 				}
-				startX = ev.Window.X
-				startW = proj.SidebarWidth.Peek()
-				dragging.Set(true)
-			case ui.PointerMove:
-				if !dragging.Peek() {
-					return
-				}
-				maxW := theme.SidebarMax
-				if ws := winSize.Peek().Width; ws > 0 {
-					avail := ws - theme.ContentMin - theme.IslandMargin*2 - theme.IslandGap
-					maxW = min(maxW, max(theme.SidebarMin, avail))
-				}
-				next := min(maxW, max(theme.SidebarMin, startW+(ev.Window.X-startX)))
-				proj.Ctrl.Dispatch(app.SetSidebarWidthCmd{Width: next})
-			case ui.PointerRelease, ui.PointerCancel:
-				dragging.Set(false)
-			}
-		}).
-		Style(
-			s.Width(theme.IslandGap),
-			s.Height(s.Fill),
-			s.NoShrink(true),
-			s.Align(s.Center),
-			s.Justify(s.Center),
-			s.Cursor(s.CursorResizeEW),
-		).
-		Children(func() {
-			// 静止时隐形，悬停呈现柔和弱灰条，拖动时以强调色全不透明显示（避免 GroupHover 压过拖动高亮）。
-			ui.Show(dragging, func() {
-				ui.Box().Style(
-					s.Width(2),
-					s.Height(s.Fill),
-					s.Margin(theme.RadiusIsland, 0),
-					s.Radius(1),
-					s.Background(s.Palette.Accent),
-				)
-			}, func() {
-				ui.Box().Style(
-					s.Width(2),
-					s.Height(s.Fill),
-					s.Margin(theme.RadiusIsland, 0),
-					s.Radius(1),
-					s.Opacity(0),
-					s.GroupHover(s.Opacity(0.55)),
-					s.Dynamic(func() s.Attr {
-						return s.Background(paletteOf(c).TextDim)
-					}),
-				)
-			})
-		})
+			}).
+			Style(
+				s.Position(s.Absolute),
+				s.ZIndex(5),
+				s.Top(theme.IslandMargin),
+				s.Bottom(theme.IslandMargin),
+				s.Width(theme.IslandGap),
+				s.Cursor(s.CursorResizeEW),
+				s.Dynamic(func() s.Attr {
+					fullW := float32(math.Round(float64(clampedW.Get())))
+					return s.Left(theme.IslandMargin + fullW)
+				}),
+			)
+	})
 }
 
 func sidebarButtonLeft(tb ui.TitleBar) float32 {
@@ -423,10 +593,15 @@ func renderOnboarding(proj *Projection, titleBar ui.Reader[ui.TitleBar]) {
 								s.Hover(s.Background(s.Palette.SurfaceHover)),
 							).
 							Children(func() {
-								renderVaultBadge(proj, func() string { return name }, 20)
+								ui.Icon(theme.IconVault.StaticSVG()).Style(
+									s.Width(15),
+									s.Height(15),
+									s.TextColor(s.Palette.TextMuted),
+									s.NoShrink(true),
+								)
 								ui.Column().Style(s.Gap(1), s.MinWidth(0)).Children(func() {
 									ui.Text(name).Style(s.FontSize(theme.FontUIRegular), s.TextColor(s.Palette.Text), s.SingleLine(true))
-									ui.Text(dir).Style(s.FontSize(theme.FontUISmall), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+									ui.Text(shortenHomePath(dir)).Style(s.FontSize(theme.FontUISmall), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 								})
 							})
 					})

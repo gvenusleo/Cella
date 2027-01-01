@@ -327,6 +327,12 @@ type settingsPageKey struct {
 	searching bool
 }
 
+type settingsScrollKey struct {
+	tab            string
+	settingsQuery  string
+	shortcutsQuery string
+}
+
 // NewSettingsView 构建带原生红绿灯的独立设置窗口视图（严格对齐 Winc 独立设置窗口，docs/ui.md §5.4）。
 func NewSettingsView(proj *Projection) func() {
 	return func() {
@@ -335,8 +341,24 @@ func NewSettingsView(proj *Projection) func() {
 		bindWindowTheme(c, proj)
 
 		var searchEl ui.Element
+		bodyScroll := ui.NewScrollState()
+		// 切换设置分类或修改设置/快捷键搜索词时回到顶部，避免停留在上一次结果的滚动偏移处。
+		ui.Watch(func() settingsScrollKey {
+			sq := strings.TrimSpace(proj.SettingsQuery.Get())
+			if sq != "" {
+				return settingsScrollKey{settingsQuery: sq}
+			}
+			tab := proj.SettingsTab.Get()
+			var kq string
+			if tab == "shortcuts" {
+				kq = strings.TrimSpace(proj.ShortcutsQuery.Get())
+			}
+			return settingsScrollKey{tab: tab, shortcutsQuery: kq}
+		}, func(_, _ settingsScrollKey) {
+			bodyScroll.ScrollTo(0, 0)
+		})
 
-		// 独立设置窗口级快捷键：⌘W 关闭设置窗，⌘F 聚焦搜索框，Esc 优先清空搜索其次关闭窗口。
+		// 独立设置窗口级快捷键：⌘W 关闭设置窗，⌘F 聚焦搜索框，Esc 优先清空搜索其次关闭窗口（忽略长按连发）。
 		ui.Shortcut(ui.Cmd, ui.KeyW, func() {
 			closeSettingsWindow(proj)
 		})
@@ -346,6 +368,9 @@ func NewSettingsView(proj *Projection) func() {
 			}
 		})
 		ui.Shortcut(0, ui.KeyEscape, func() {
+			if c.ShortcutRepeated() {
+				return
+			}
 			if proj.SettingsQuery.Peek() != "" {
 				proj.SettingsQuery.Set("")
 				return
@@ -403,17 +428,15 @@ func NewSettingsView(proj *Projection) func() {
 				})
 			})
 
-			// 左右分栏 1 DIP 极细竖线（对齐 Winc draw_standalone）。
-			ui.Box().Style(
-				s.Width(1),
-				s.Height(s.Fill),
+			// 左右分栏 1 DIP 极细竖线（MyGo 原生 ui.Divider，对齐 Winc draw_standalone）。
+			ui.Divider().Style(
 				s.NoShrink(true),
 				s.Dynamic(func() s.Attr {
 					return s.Background(paletteOf(c).Separator)
 				}),
 			)
 
-			// 右侧内容区（card）：顶部 46 DIP 面包屑顶栏 + 可滚动设置正文（最大宽 680 DIP 居中）。
+			// 右侧内容区（card）：顶部 46 DIP 面包屑顶栏（仅滚动后浮现底线）+ 可滚动设置正文（最大宽 680 DIP 居中）。
 			ui.Column().Style(
 				s.Grow(1),
 				s.MinWidth(0),
@@ -422,9 +445,9 @@ func NewSettingsView(proj *Projection) func() {
 					return s.Background(paletteOf(c).Card)
 				}),
 			).Children(func() {
-				renderSettingsTopBar(proj, titleBar)
+				renderSettingsTopBar(proj, titleBar, bodyScroll)
 
-				ui.ScrollView().Style(
+				ui.ScrollView().TrackScroll(bodyScroll).Style(
 					s.Width(s.Fill),
 					s.Grow(1),
 					s.MinHeight(0),
@@ -480,7 +503,7 @@ func closeSettingsWindow(proj *Projection) {
 	}
 }
 
-func renderSettingsTopBar(proj *Projection, titleBar ui.Reader[ui.TitleBar]) {
+func renderSettingsTopBar(proj *Projection, titleBar ui.Reader[ui.TitleBar], bodyScroll *ui.ScrollState) {
 	c := ui.Current()
 	ui.Row().Style(
 		s.Width(s.Fill),
@@ -496,10 +519,15 @@ func renderSettingsTopBar(proj *Projection, titleBar ui.Reader[ui.TitleBar]) {
 			if tb.Right > 0 {
 				rightPad = max(rightPad, tb.Right+10)
 			}
+			// 对齐 Winc：滚动量为 0 时不显示顶栏底线，仅正文滚动后浮现。
+			borderCol := s.Transparent
+			if bodyScroll.Y() > 1 {
+				borderCol = paletteOf(c).Separator
+			}
 			return s.Of(
 				s.Height(h),
 				s.Padding(0, rightPad, 0, 20),
-				s.BorderColor(paletteOf(c).Separator),
+				s.BorderColor(borderCol),
 			)
 		}),
 	).Children(func() {
@@ -552,59 +580,27 @@ func renderSettingsSearchBox(
 	ref *ui.Element,
 ) {
 	c := ui.Current()
-	ui.Row().Style(
-		s.Width(s.Fill),
-		s.Height(28),
-		s.Padding(0, 6, 0, 8),
-		s.Gap(6),
-		s.Radius(theme.RadiusRow),
-		s.Align(s.Center),
-		s.Dynamic(func() s.Attr {
-			return s.Background(paletteOf(c).SelectedInactive)
-		}),
-	).Children(func() {
-		ui.Icon(theme.IconSearch.StaticSVG()).Style(
-			s.Width(13),
-			s.Height(13),
-			s.NoShrink(true),
-			s.Dynamic(func() s.Attr { return s.TextColor(paletteOf(c).TextDim) }),
+	// 复用 MyGo 原生 ui.SearchField：自带放大镜、清空按钮、Esc 先清字与 RoleSearch 语义。
+	inp := ui.SearchField(query).
+		Placeholder(placeholder).
+		Label(label).
+		FocusRing(false).
+		Style(
+			s.Width(s.Fill),
+			s.MinWidth(0),
+			s.Height(28),
+			s.Padding(5, 24, 5, 28),
+			s.Radius(theme.RadiusRow),
+			s.BorderWidth(0),
+			s.FontSize(theme.FontUIRegular),
+			s.TextColor(s.Palette.Text),
+			s.Dynamic(func() s.Attr {
+				return s.Background(paletteOf(c).SelectedInactive)
+			}),
 		)
-		inp := ui.TextInput(query).
-			Placeholder(placeholder).
-			Label(label).
-			FocusRing(false).
-			Style(
-				s.Grow(1),
-				s.MinWidth(0),
-				s.Height(24),
-				s.Padding(0),
-				s.Background(s.Transparent),
-				s.BorderWidth(0),
-				s.FontSize(theme.FontUIRegular),
-				s.TextColor(s.Palette.Text),
-			)
-		if ref != nil {
-			inp.Ref(ref)
-		}
-		ui.Show(func() bool { return query.Get() != "" }, func() {
-			ui.ButtonBase().
-				Label("清空"+label).
-				OnClick(func() { query.Set("") }).
-				Style(
-					s.Width(16),
-					s.Height(16),
-					s.Radius(4),
-					s.Align(s.Center),
-					s.Justify(s.Center),
-					s.NoShrink(true),
-					s.TextColor(s.Palette.TextMuted),
-					s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
-				).
-				Children(func() {
-					ui.Icon(theme.IconClose.StaticSVG()).Style(s.Width(10), s.Height(10))
-				})
-		})
-	})
+	if ref != nil {
+		inp.Ref(ref)
+	}
 }
 
 func renderSettingsNavItem(proj *Projection, item settingsNavItem) {
@@ -1103,6 +1099,7 @@ func renderAboutPage() {
 							s.Gap(4),
 							s.Radius(theme.RadiusRow),
 							s.Align(s.Center),
+							s.Cursor(s.CursorPointer),
 							s.TextColor(s.Palette.TextMuted),
 							s.NoWrap(true),
 							s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
@@ -1315,36 +1312,19 @@ func settingsSection(title string, content func()) {
 func settingsDivider() {
 	c := ui.Current()
 	ui.Box().Style(s.Width(s.Fill), s.Padding(0, 14)).Children(func() {
-		ui.Box().Style(
-			s.Width(s.Fill),
-			s.Height(1),
-			s.Dynamic(func() s.Attr {
-				return s.Background(paletteOf(c).Separator)
-			}),
-		)
+		ui.Divider().Style(s.Dynamic(func() s.Attr {
+			return s.Background(paletteOf(c).Separator)
+		}))
 	})
 }
 
 func settingsActionBtn(label string, onClick func()) {
-	c := ui.Current()
-	ui.ButtonBase().
-		Label(label).
+	ui.Button(label).
 		OnClick(onClick).
 		Style(
 			s.Height(26),
 			s.Padding(0, 10),
 			s.Radius(theme.RadiusRow),
-			s.TextColor(s.Palette.Text),
 			s.FontSize(theme.FontUISmall),
-			s.NoWrap(true),
-			s.Hover(s.Background(s.Palette.SurfaceHover)),
-			s.Pressed(s.Background(s.Palette.SurfacePressed)),
-			s.Dynamic(func() s.Attr {
-				p := paletteOf(c)
-				return s.Of(s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border))
-			}),
-		).
-		Children(func() {
-			ui.Text(label)
-		})
+		)
 }

@@ -275,6 +275,7 @@ func main() {
 				if !ctrl.VaultOpen() || proj.HasModalOverlay() {
 					return
 				}
+				proj.DismissSidebarPopups()
 				fn()
 			})
 		}
@@ -405,7 +406,7 @@ func main() {
 						Label: "过滤文件树",
 						Click: func(_ *mygo.MenuItem, win *mygo.Window) {
 							runMainMenuAction(win, func() {
-								proj.TreeFilterOpen.Set(true)
+								proj.OpenTreeFilter()
 							})
 						},
 					},

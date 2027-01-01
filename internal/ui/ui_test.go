@@ -126,35 +126,167 @@ func TestShellSidebarTitleBarTabsPickerFilterAndConflict(t *testing.T) {
 	if !tt.HasText("beta.md") {
 		t.Fatalf("expected beta.md in filtered tree, texts=%q", tt.Texts())
 	}
-	if err := tt.Click("关闭过滤"); err != nil {
-		t.Fatalf("close tree filter failed: %v", err)
+	// 原生 ui.SearchField 支持两段 Esc：第一次清空过滤词，第二次关闭过滤条。
+	if err := tt.Click("过滤文件树"); err != nil {
+		t.Fatalf("focus tree filter failed: %v", err)
+	}
+	tt.Key(0, myui.KeyEscape)
+	if proj.TreeFilterQuery.Peek() != "" || !proj.TreeFilterOpen.Peek() {
+		t.Fatalf("first Esc should clear query while keeping bar open: q=%q open=%v", proj.TreeFilterQuery.Peek(), proj.TreeFilterOpen.Peek())
+	}
+	tt.Key(0, myui.KeyEscape)
+	if proj.TreeFilterOpen.Peek() {
+		t.Fatal("second Esc should close empty tree filter bar")
+	}
+	// 通过顶栏「更多操作」菜单执行全部折叠（同时校验新建笔记/新建文件夹收纳于此菜单）。
+	if err := tt.Click("更多操作"); err != nil {
+		t.Fatalf("click sidebar more menu failed: %v", err)
+	}
+	if !proj.SidebarMoreOpen.Peek() {
+		t.Fatal("expected sidebar more menu to open")
 	}
 	if err := tt.Click("全部折叠"); err != nil {
-		t.Fatalf("click collapse all failed: %v", err)
+		t.Fatalf("click collapse all in more menu failed: %v", err)
 	}
 	if proj.ExpandedDirs.Has("notes") {
 		t.Fatal("expected collapse all to clear expanded dirs")
 	}
 
-	// 验证 ⌘P 快速打开浮层搜索并直达文档。
+	// 验证 6 DIP 隐形分隔热区拖动调宽、拖过最小宽度一半自动收起（松手前拖回可重开，松手后恢复拖拽前宽度）及双击复位。
+	splitBox, ok := tt.Find("调整侧栏宽度")
+	if !ok {
+		t.Fatal("sidebar splitter not found")
+	}
+	origW := proj.SidebarWidth.Peek()
+	tt.Drag(
+		myui.Point{X: splitBox.X + splitBox.W/2, Y: splitBox.Y + splitBox.H/2},
+		myui.Point{X: splitBox.X + splitBox.W/2 + 40, Y: splitBox.Y + splitBox.H/2},
+	)
+	tt.Frame()
+	widenedW := proj.SidebarWidth.Peek()
+	if widenedW <= origW+20 {
+		t.Fatalf("dragging splitter did not widen sidebar: before=%.1f after=%.1f", origW, widenedW)
+	}
+
+	// 向左拖过最小宽度一半（90 DIP）自动收起，未松手前拖回阈值以上平滑重开；再次拖过阈值并松手后收起且恢复拖拽前宽度。
+	splitBox, ok = tt.Find("调整侧栏宽度")
+	if !ok {
+		t.Fatal("sidebar splitter missing after widen")
+	}
+	midY := splitBox.Y + splitBox.H/2
+	startPt := myui.Point{X: splitBox.X + splitBox.W/2, Y: midY}
+	tt.Press(startPt, 0)
+	tt.MoveTo(myui.Point{X: startPt.X - (widenedW - 60), Y: midY})
+	tt.Frame()
+	if proj.SidebarOpen.Peek() {
+		t.Fatal("expected dragging below half min width to auto-collapse sidebar")
+	}
+	tt.MoveTo(myui.Point{X: startPt.X - (widenedW - 210), Y: midY})
+	tt.Frame()
+	if !proj.SidebarOpen.Peek() {
+		t.Fatal("expected dragging back above threshold before release to reopen sidebar")
+	}
+	tt.MoveTo(myui.Point{X: startPt.X - (widenedW - 50), Y: midY})
+	tt.Frame()
+	tt.Release(myui.Point{X: startPt.X - (widenedW - 50), Y: midY})
+	tt.Advance(250 * time.Millisecond)
+	if proj.SidebarOpen.Peek() {
+		t.Fatal("expected sidebar to stay collapsed after release below threshold")
+	}
+	if gotW := proj.SidebarWidth.Peek(); gotW != widenedW {
+		t.Fatalf("sidebar width after drag-collapse = %.1f, want restored pre-drag %.1f", gotW, widenedW)
+	}
+
+	// 重新展开并双击分隔热区恢复默认宽度 248 DIP。
+	tt.Key(myui.Cmd, myui.KeyBackslash)
+	tt.Advance(250 * time.Millisecond)
+	splitBox, ok = tt.Find("调整侧栏宽度")
+	if !ok {
+		t.Fatal("sidebar splitter missing after reopen")
+	}
+	dblPt := myui.Point{X: splitBox.X + splitBox.W/2, Y: splitBox.Y + splitBox.H/2}
+	tt.PressButton(dblPt, 0, 2)
+	tt.ReleaseButton(dblPt, 0)
+	tt.Frame()
+	if gotW := proj.SidebarWidth.Peek(); gotW != theme.SidebarDefault {
+		t.Fatalf("double-click splitter width = %.1f, want %.1f", gotW, theme.SidebarDefault)
+	}
+
+	// 分数窗宽下向右拖至上限不得因四舍五入越界而将侧栏意外折叠锁死。
+	tt.Resize(750.5, 800)
+	tt.Frame()
+	splitBox, ok = tt.Find("调整侧栏宽度")
+	if !ok {
+		t.Fatal("sidebar splitter missing at fractional width 750.5")
+	}
+	tt.Drag(
+		myui.Point{X: splitBox.X + splitBox.W/2, Y: splitBox.Y + splitBox.H/2},
+		myui.Point{X: splitBox.X + splitBox.W/2 + 200, Y: splitBox.Y + splitBox.H/2},
+	)
+	tt.Advance(250 * time.Millisecond)
+	if !proj.SidebarOpen.Peek() {
+		t.Fatal("dragging splitter right at fractional width 750.5 unexpectedly collapsed sidebar")
+	}
+	if _, visible := tt.Find("文件树"); !visible {
+		t.Fatal("sidebar file tree unexpectedly hidden after fractional-width drag")
+	}
+	if gotW := proj.SidebarWidth.Peek(); gotW > 372 {
+		t.Fatalf("fractional-width sidebar exceeded floored cap: got %.1f, want <= 372", gotW)
+	}
+	tt.Resize(1200, 800)
+	tt.Frame()
+	ctrl.Dispatch(app.SetSidebarWidthCmd{Width: theme.SidebarDefault})
+	tt.Frame()
+
+	// 验证 ⌘P 快速打开浮层：Tab 不得抢走输入框焦点，键盘回车与点击均可直达文档。
 	tt.Key(myui.Cmd, myui.KeyP)
 	if !proj.PickerOpen.Peek() {
 		t.Fatal("expected Cmd+P to open quick open picker")
 	}
-	proj.PickerQuery.Set("beta")
+	tt.Key(0, myui.KeyTab)
+	tt.Key(0, myui.KeyDown)
+	tt.Key(0, myui.KeyEnter)
+	if proj.PickerOpen.Peek() || ctrl.ActiveDocPath() != "notes/beta.md" {
+		t.Fatalf("picker keyboard submit after Tab failed: open=%v active=%q", proj.PickerOpen.Peek(), ctrl.ActiveDocPath())
+	}
+	tt.Key(myui.Cmd, myui.KeyP)
+	proj.PickerQuery.Set("alpha")
 	tt.Frame()
-	if err := tt.Click("notes/beta.md"); err != nil {
+	if err := tt.Click("notes/alpha.md"); err != nil {
 		t.Fatalf("click picker match failed: %v", err)
 	}
-	if ctrl.ActiveDocPath() != "notes/beta.md" {
-		t.Fatalf("picker active doc = %q, want notes/beta.md", ctrl.ActiveDocPath())
+	if ctrl.ActiveDocPath() != "notes/alpha.md" {
+		t.Fatalf("picker active doc = %q, want notes/alpha.md", ctrl.ActiveDocPath())
 	}
 
-	// 快捷键 ⌘\ 收起侧栏：侧栏按钮位置保持纹丝不动，且首个标签左缘避让红绿灯与按钮。
+	// 快捷键 ⌘\ 收起侧栏：先打开「更多操作」菜单以验证收起时立即关闭且重开不复活，
+	// 同时验证 200ms 滑移动画中段、落位隐藏、固定侧栏按钮纹丝不动与标签连续避让。
+	if err := tt.Click("更多操作"); err != nil {
+		t.Fatalf("click sidebar more before collapse failed: %v", err)
+	}
+	if !proj.SidebarMoreOpen.Peek() {
+		t.Fatal("expected sidebar more menu open before collapse")
+	}
+	tabOpenBox, ok := tt.Find("alpha")
+	if !ok {
+		t.Fatal("tab alpha not found before sidebar collapse")
+	}
 	tt.Key(myui.Cmd, myui.KeyBackslash)
 	if proj.SidebarOpen.Peek() {
 		t.Fatal("expected Cmd+\\ to collapse sidebar")
 	}
+	if proj.SidebarMoreOpen.Peek() {
+		t.Fatal("expected collapsing sidebar to dismiss more menu immediately")
+	}
+	tt.Advance(80 * time.Millisecond)
+	tabMidBox, ok := tt.Find("alpha")
+	if !ok {
+		t.Fatal("tab alpha not found mid-animation")
+	}
+	if tabMidBox.X >= tabOpenBox.X-10 {
+		t.Fatalf("expected sidebar close animation to slide content left at 80ms: open=%.1f mid=%.1f", tabOpenBox.X, tabMidBox.X)
+	}
+	tt.Advance(200 * time.Millisecond)
 	btnClosedBox, ok := tt.Find("切换侧栏")
 	if !ok || btnClosedBox.X != btnOpenBox.X || btnClosedBox.Y != btnOpenBox.Y {
 		t.Fatalf("sidebar button moved on collapse: open=%+v closed=%+v", btnOpenBox, btnClosedBox)
@@ -166,7 +298,22 @@ func TestShellSidebarTitleBarTabsPickerFilterAndConflict(t *testing.T) {
 	if tabBox.X < btnClosedBox.X+btnClosedBox.W {
 		t.Fatalf("tab alpha overlapped fixed sidebar button: tab=%+v btn=%+v", tabBox, btnClosedBox)
 	}
+	if _, stillVisible := tt.Find("文件树"); stillVisible {
+		t.Fatal("expected collapsed sidebar file tree to be hidden once settled")
+	}
+	// 展开中途打断反向再收起，随后重新展开等待落位。
 	tt.Key(myui.Cmd, myui.KeyBackslash)
+	tt.Advance(80 * time.Millisecond)
+	tt.Key(myui.Cmd, myui.KeyBackslash)
+	tt.Advance(250 * time.Millisecond)
+	if proj.SidebarOpen.Peek() {
+		t.Fatal("expected mid-flight reversal to settle closed")
+	}
+	tt.Key(myui.Cmd, myui.KeyBackslash)
+	tt.Advance(250 * time.Millisecond)
+	if proj.SidebarMoreOpen.Peek() {
+		t.Fatal("expected dismissed sidebar more menu not to resurrect on reopen")
+	}
 
 	// 触发外部冲突横幅并验证「重新加载」恢复磁盘内容。
 	ctrl.Dispatch(app.OpenDocCmd{DocPath: "notes/alpha.md"})
@@ -531,7 +678,7 @@ func TestKubaiIconsStaticAndHoverMotion(t *testing.T) {
 		theme.IconChevronRight, theme.IconChevronDown, theme.IconAlertTriangle, theme.IconSave,
 		theme.IconVault, theme.IconPalette, theme.IconSliders, theme.IconBlocks,
 		theme.IconKeyboard, theme.IconInfo, theme.IconRotateCcw, theme.IconEdit,
-		theme.IconArrowUpRight,
+		theme.IconArrowUpRight, theme.IconMore, theme.IconChevronsUpDown, theme.IconCheck,
 	}
 	for _, ic := range icons {
 		svg := ic.StaticSVG()

@@ -1,8 +1,10 @@
 package ui
 
 import (
+	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -14,87 +16,119 @@ import (
 )
 
 // renderSidebarIsland 渲染与右侧内容岛顶底严丝合缝的悬浮侧栏圆角岛（无外框线条，docs/ui.md §2.1 & §5.1）。
-func renderSidebarIsland(proj *Projection) {
+func renderSidebarIsland(proj *Projection, effectiveSidebarOpen *ui.Memo[bool]) {
 	ui.Column().Style(
-		s.NoShrink(true),
+		s.Width(s.Fill),
 		s.Height(s.Fill),
-		s.Width(func() s.Length { return s.Px(proj.SidebarWidth.Get()) }),
 		s.Radius(theme.RadiusIsland),
 		s.Background(s.Palette.Surface),
 	).Children(func() {
-		// 顶部 40 DIP 融合顶栏带：承接系统红绿灯与绝对定位的固定侧栏按钮，空白处原生可拖动窗口。
-		ui.Box().DragWindow().Style(
-			s.Width(s.Fill),
-			s.Height(theme.TopBarHeight),
-			s.NoShrink(true),
-		)
+		// 顶部 40 DIP 融合顶栏带：左红绿灯与固定侧栏按钮、中部原生拖动区、右端仅「过滤文件」与「更多操作」两枚按钮。
+		renderSidebarTopBar(proj)
 
-		// 第二行 32 DIP 上下文栏：左侧彩色首字母徽章 + 知识库切换入口，右侧紧凑图标工具栏。
-		renderSidebarContextRow(proj)
+		// 可选文件树实时过滤框（点击顶栏过滤图标展开，对齐 Winc tree_filter）。
+		renderSidebarFilterBar(proj, effectiveSidebarOpen)
 
-		// 可选文件树实时过滤框（点击侧栏过滤图标展开，对齐 Winc tree_filter）。
-		renderSidebarFilterBar(proj)
-
-		// 文件树主体（紧凑 24 DIP 行高，左右 8 DIP 胶囊内缩）。
+		// 文件树主体（紧接顶栏下方展开，紧凑 24 DIP 行高，左右 8 DIP 胶囊内缩）。
 		renderFileTree(proj)
 
-		// 底部轻量设置入口。
+		// 底部 40 DIP 静默锚点栏：左侧完整 Vault 名称与向上弹出切换菜单，右侧单枚安静齿轮图标。
 		renderSidebarFooter(proj)
 	})
 }
 
-func renderSidebarContextRow(proj *Projection) {
+func renderSidebarTopBar(proj *Projection) {
 	c := ui.Current()
 	ui.Row().Style(
 		s.Width(s.Fill),
-		s.Height(theme.SidebarHeaderH),
+		s.Height(theme.TopBarHeight),
 		s.NoShrink(true),
-		s.Padding(0, 6, 0, 8),
+		s.Padding(0, 8, 0, 0),
 		s.Gap(2),
 		s.Align(s.Center),
 	).Children(func() {
-		// 左侧：知识库徽章 + 名称 + 下拉箭头（点击弹出最近知识库菜单）。
-		var switcherBtn ui.Element
-		switcherBtn = ui.ButtonBase().
-			Label("切换知识库").
+		// 左侧与中部空白原生可拖动窗口，与右侧按钮分离为兄弟节点，避免拖拽与点击互抢。
+		ui.Box().DragWindow().Style(
+			s.Grow(1),
+			s.Height(s.Fill),
+		)
+
+		filterHovered := ui.NewSignal(false)
+		ui.ButtonBase().
+			Label("过滤文件").
+			Tooltip("过滤文件树").
+			OnHover(filterHovered.Set).
 			OnClick(func() {
-				proj.VaultMenuOpen.Set(!proj.VaultMenuOpen.Peek())
+				open := !proj.TreeFilterOpen.Peek()
+				proj.TreeFilterOpen.Set(open)
+				if !open {
+					proj.TreeFilterQuery.Set("")
+				}
 			}).
 			Style(
-				s.Grow(1),
-				s.MinWidth(0),
-				s.NoShrink(false),
-				s.Shrink(1),
-				s.Height(theme.ButtonSmall),
-				s.Padding(0, 4, 0, 3),
-				s.Gap(5),
+				s.Width(26),
+				s.Height(26),
+				s.NoShrink(true),
 				s.Radius(theme.RadiusRow),
-				s.Justify(s.Start),
 				s.Align(s.Center),
-				s.Hover(s.Background(s.Palette.SurfaceHover)),
+				s.Justify(s.Center),
+				s.TextColor(s.Palette.TextMuted),
+				s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
 				s.Pressed(s.Background(s.Palette.SurfacePressed)),
+				s.Dynamic(func() s.Attr {
+					if proj.TreeFilterOpen.Get() {
+						return s.Of(s.Background(paletteOf(c).Hover), s.TextColor(s.Palette.Text))
+					}
+					return s.Attr{}
+				}),
 			).
 			Children(func() {
-				renderVaultBadge(proj, proj.VaultName.Get, 20)
-				ui.Text(proj.VaultName).Style(
-					s.FontSize(theme.FontUIRegular),
-					s.FontWeight(s.Medium),
-					s.TextColor(s.Palette.Text),
-					s.SingleLine(true),
-					s.MinWidth(0),
-				)
-				ui.Icon(theme.IconChevronDown.StaticSVG()).Style(
-					s.Width(12),
-					s.Height(12),
-					s.TextColor(s.Palette.TextMuted),
-					s.NoShrink(true),
-				)
+				theme.IconSearch.View(theme.IconOptions{
+					Size:       15,
+					Color:      s.Palette.TextMuted,
+					HoverColor: s.Palette.Text,
+					Hovered:    filterHovered,
+				})
 			})
 
-		ui.Popover(switcherBtn, proj.VaultMenuOpen, func(panel ui.Element) {
+		// 更多操作菜单：使用 MyGo 原生 ui.MenuBase，收拢新建笔记、新建文件夹与全部折叠。
+		moreHovered := ui.NewSignal(false)
+		moreMenu := ui.MenuBase(proj.SidebarMoreOpen)
+		moreMenu.Trigger.
+			Label("更多操作").
+			Tooltip("更多操作").
+			OnHover(moreHovered.Set).
+			Style(
+				s.Width(26),
+				s.Height(26),
+				s.NoShrink(true),
+				s.Radius(theme.RadiusRow),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.TextColor(s.Palette.TextMuted),
+				s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
+				s.Pressed(s.Background(s.Palette.SurfacePressed)),
+				s.Dynamic(func() s.Attr {
+					if proj.SidebarMoreOpen.Get() {
+						return s.Of(s.Background(paletteOf(c).Hover), s.TextColor(s.Palette.Text))
+					}
+					return s.Attr{}
+				}),
+			).
+			Children(func() {
+				theme.IconMore.View(theme.IconOptions{
+					Size:       15,
+					Color:      s.Palette.TextMuted,
+					HoverColor: s.Palette.Text,
+					Hovered:    moreHovered,
+				})
+			})
+
+		newNoteKey := ui.ShortcutText(ui.Cmd, ui.KeyN)
+		moreMenu.Popup(func(panel ui.Element) {
 			panel.Style(
-				s.Width(252),
-				s.Padding(6),
+				s.Width(188),
+				s.Padding(5),
 				s.Gap(2),
 				s.Radius(theme.RadiusPopup),
 				s.Dynamic(func() s.Attr {
@@ -107,218 +141,145 @@ func renderSidebarContextRow(proj *Projection) {
 					)
 				}),
 			)
-			ui.Text("切换知识库").Style(
-				s.FontSize(theme.FontUISmall),
-				s.TextColor(s.Palette.TextMuted),
-				s.Padding(4, 8, 6, 8),
-			)
-
-			ui.For(proj.RecentVaults, func(dir string) string { return dir }, func(dir string) {
-				name := filepath.Base(dir)
-				ui.ButtonBase().
-					Label(name).
-					OnClick(func() {
-						proj.VaultMenuOpen.Set(false)
-						proj.Ctrl.Dispatch(app.OpenVaultCmd{Dir: dir})
-					}).
-					Style(
-						s.Width(s.Fill),
-						s.Padding(5, 8),
-						s.Gap(8),
-						s.Radius(theme.RadiusRow),
-						s.Align(s.Center),
-						s.Justify(s.Start),
-						s.Hover(s.Background(s.Palette.SurfaceHover)),
-					).
-					Children(func() {
-						renderVaultBadge(proj, func() string { return name }, 18)
-						ui.Column().Style(s.Gap(1), s.MinWidth(0)).Children(func() {
-							ui.Text(name).Style(s.FontSize(theme.FontUIRegular), s.TextColor(s.Palette.Text), s.SingleLine(true))
-							ui.Text(dir).Style(s.FontSize(theme.FontUISmall), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
-						})
-					})
-			})
-
-			ui.Box().Style(s.Width(s.Fill), s.Padding(4, 4)).Children(func() {
-				ui.Box().Style(
-					s.Width(s.Fill),
-					s.Height(1),
-					s.Dynamic(func() s.Attr { return s.Background(paletteOf(c).Separator) }),
-				)
-			})
-			ui.ButtonBase().
-				Label("打开其他知识库").
-				OnClick(func() {
-					proj.VaultMenuOpen.Set(false)
-					if proj.Actions.PickVaultFolder != nil {
-						proj.Actions.PickVaultFolder()
-					}
-				}).
-				Style(
-					s.Width(s.Fill),
-					s.Height(28),
-					s.Padding(0, 8),
-					s.Radius(theme.RadiusRow),
-					s.Justify(s.Start),
-					s.Gap(6),
-					s.TextColor(s.Palette.Text),
-					s.Hover(s.Background(s.Palette.SurfaceHover)),
-				).
-				Children(func() {
-					ui.Icon(theme.IconFolderOpen.StaticSVG()).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.TextMuted))
-					ui.Text("打开其他知识库…").Style(s.FontSize(theme.FontUIRegular))
-				})
-		})
-
-		// 右侧：与 Winc 一致的 22×22 紧凑图标工具组（过滤文件、新建笔记、新建文件夹、全部折叠）。
-		ui.Row().Style(s.Gap(1), s.Align(s.Center), s.NoShrink(true)).Children(func() {
-			sidebarToolBtn("过滤文件", "过滤文件树", theme.IconSearch, func() {
-				open := !proj.TreeFilterOpen.Peek()
-				proj.TreeFilterOpen.Set(open)
-				if !open {
-					proj.TreeFilterQuery.Set("")
-				}
-			})
-			sidebarToolBtn("新建笔记", "新建笔记  "+ui.ShortcutText(ui.Cmd, ui.KeyN), theme.IconFilePlus, func() {
+			renderSidebarMenuItem(moreMenu, "新建笔记", newNoteKey, theme.IconFilePlus, func() {
 				next := proj.Ctrl.NextAvailableNotePath("")
 				proj.Ctrl.Dispatch(app.CreateDocCmd{DocPath: next})
 			})
-			sidebarToolBtn("新建文件夹", "新建文件夹", theme.IconFolderPlus, func() {
+			renderSidebarMenuItem(moreMenu, "新建文件夹", "", theme.IconFolderPlus, func() {
 				proj.NewFolderParent.Set("")
 				proj.NewFolderDraft.Set("")
 				proj.NewFolderOpen.Set(true)
 			})
-			sidebarToolBtn("全部折叠", "折叠全部文件夹", theme.IconCollapseAll, func() {
+			ui.Box().Style(s.Width(s.Fill), s.Padding(3, 6)).Children(func() {
+				ui.Divider().Style(s.Dynamic(func() s.Attr { return s.Background(paletteOf(c).Separator) }))
+			})
+			renderSidebarMenuItem(moreMenu, "全部折叠", "", theme.IconCollapseAll, func() {
 				proj.ExpandedDirs.Clear()
 			})
-		})
+		}, ui.Placement{Side: ui.SideBottom, Align: s.End, Offset: 4})
 	})
 }
 
-func renderSidebarFilterBar(proj *Projection) {
+func renderSidebarMenuItem(menu *ui.MenuParts, label, shortcut string, icon *theme.Icon, onClick func()) {
+	menu.Item().
+		Label(label).
+		FocusRing(false).
+		OnClick(onClick).
+		Style(
+			s.Width(s.Fill),
+			s.Height(28),
+			s.Padding(0, 8),
+			s.Radius(theme.RadiusRow),
+			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
+			s.TextColor(s.Palette.Text),
+			s.Hover(s.Background(s.Palette.SurfaceHover)),
+			s.Focused(s.Background(s.Palette.SurfaceHover)),
+		).
+		Children(func() {
+			ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+				ui.Icon(icon.StaticSVG()).Style(
+					s.Width(14),
+					s.Height(14),
+					s.TextColor(s.Palette.TextMuted),
+					s.NoShrink(true),
+				)
+				ui.Text(label).Style(s.FontSize(theme.FontUIRegular), s.NoWrap(true))
+			})
+			if shortcut != "" {
+				ui.Text(shortcut).Style(
+					s.FontSize(theme.FontUISmall),
+					s.TextColor(s.Palette.TextMuted),
+					s.NoWrap(true),
+				)
+			}
+		})
+}
+
+func renderSidebarFilterBar(proj *Projection, effectiveSidebarOpen *ui.Memo[bool]) {
 	c := ui.Current()
+	var filterEl ui.Element
+
+	ui.Watch(proj.treeFilterFocusSeq.Get, func(seq, _ uint64) {
+		if seq == 0 {
+			return
+		}
+		// 延迟到本帧 Show 挂载与侧栏解除隐藏后聚焦，确保从收起态经菜单触发过滤时可靠落焦。
+		c.Post(func() {
+			if effectiveSidebarOpen.Peek() && filterEl.Valid() {
+				filterEl.Focus()
+			}
+		})
+	})
 
 	ui.Show(proj.TreeFilterOpen, func() {
-		ui.Box().Style(s.Width(s.Fill), s.Padding(4, 8, 2, 8), s.NoShrink(true)).Children(func() {
-			ui.Row().Style(
-				s.Width(s.Fill),
-				s.Height(26),
-				s.Padding(0, 6, 0, 8),
-				s.Gap(6),
-				s.Radius(theme.RadiusRow),
-				s.Align(s.Center),
-				s.Dynamic(func() s.Attr {
-					return s.Background(paletteOf(c).SelectedInactive)
-				}),
-			).Children(func() {
-				ui.Icon(theme.IconSearch.StaticSVG()).Style(
-					s.Width(12),
-					s.Height(12),
-					s.NoShrink(true),
-					s.Dynamic(func() s.Attr { return s.TextColor(paletteOf(c).TextDim) }),
-				)
-				ui.TextInput(proj.TreeFilterQuery).
+		// 使用 MyGo 原生 ui.SearchField（自带放大镜、清空按钮与 Esc 先清字语义）；
+		// 查询为空时 Esc 冒泡至此容器关闭过滤条（忽略长按连发，避免清字后顺手关闭）。
+		ui.Box().
+			OnKey(func(ev ui.KeyEvent) bool {
+				if ev.Key == ui.KeyEscape && ev.Mods == 0 && !ev.Repeat {
+					proj.TreeFilterQuery.Set("")
+					proj.TreeFilterOpen.Set(false)
+					return true
+				}
+				return false
+			}).
+			Style(s.Width(s.Fill), s.Padding(4, 8, 2, 8), s.NoShrink(true)).
+			Children(func() {
+				ui.SearchField(proj.TreeFilterQuery).
+					Ref(&filterEl).
 					Placeholder("过滤文件…").
 					Label("过滤文件树").
 					FocusRing(false).
 					AutoFocus().
-					OnKey(func(ev ui.KeyEvent) bool {
-						if ev.Key == ui.KeyEscape {
-							proj.TreeFilterQuery.Set("")
-							proj.TreeFilterOpen.Set(false)
-							return true
-						}
-						return false
-					}).
 					Style(
-						s.Grow(1),
+						s.Width(s.Fill),
 						s.MinWidth(0),
-						s.Height(22),
-						s.Padding(0),
-						s.Background(s.Transparent),
+						s.Height(26),
+						s.Padding(4, 24, 4, 28),
+						s.Radius(theme.RadiusRow),
 						s.BorderWidth(0),
 						s.FontSize(theme.FontUISmall),
 						s.TextColor(s.Palette.Text),
+						s.Dynamic(func() s.Attr {
+							return s.Background(paletteOf(c).SelectedInactive)
+						}),
 					)
-				ui.ButtonBase().
-					Label("关闭过滤").
-					OnClick(func() {
-						proj.TreeFilterQuery.Set("")
-						proj.TreeFilterOpen.Set(false)
-					}).
-					Style(
-						s.Width(16),
-						s.Height(16),
-						s.Radius(4),
-						s.Align(s.Center),
-						s.Justify(s.Center),
-						s.NoShrink(true),
-						s.TextColor(s.Palette.TextMuted),
-						s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
-					).
-					Children(func() {
-						ui.Icon(theme.IconClose.StaticSVG()).Style(s.Width(10), s.Height(10))
-					})
 			})
-		})
 	})
 }
 
-func sidebarToolBtn(label, tip string, icon *theme.Icon, onClick func()) {
-	hovered := ui.NewSignal(false)
-	ui.ButtonBase().
-		Label(label).
-		Tooltip(tip).
-		OnHover(hovered.Set).
-		OnClick(onClick).
-		Style(
-			s.Width(22),
-			s.Height(22),
-			s.Radius(theme.RadiusRow),
-			s.Align(s.Center),
-			s.Justify(s.Center),
-			s.TextColor(s.Palette.TextMuted),
-			s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
-			s.Pressed(s.Background(s.Palette.SurfacePressed)),
-		).
-		Children(func() {
-			icon.View(theme.IconOptions{
-				Size:       14,
-				Color:      s.Palette.TextMuted,
-				HoverColor: s.Palette.Text,
-				Hovered:    hovered,
-			})
-		})
+func shortenHomePath(dir string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return dir
+	}
+	cleanDir := filepath.Clean(dir)
+	cleanHome := filepath.Clean(home)
+	if len(cleanDir) == len(cleanHome) && samePathPrefix(cleanDir, cleanHome) {
+		return "~"
+	}
+	sep := string(filepath.Separator)
+	if strings.HasSuffix(cleanHome, sep) {
+		if samePathPrefix(cleanDir, cleanHome) {
+			return "~" + sep + cleanDir[len(cleanHome):]
+		}
+		return dir
+	}
+	if samePathPrefix(cleanDir, cleanHome+sep) {
+		return "~" + cleanDir[len(cleanHome):]
+	}
+	return dir
 }
 
-// renderVaultBadge 渲染 Winc 风格的 20×20 彩色首字母圆角徽章。
-func renderVaultBadge(_ *Projection, name func() string, size float32) {
-	c := ui.Current()
-	ui.Box().Style(
-		s.Width(size),
-		s.Height(size),
-		s.Radius(5),
-		s.NoShrink(true),
-		s.Align(s.Center),
-		s.Justify(s.Center),
-		s.Dynamic(func() s.Attr {
-			_, bg, _ := paletteOf(c).VaultBadge(name())
-			return s.Background(bg)
-		}),
-	).Children(func() {
-		ui.Text(func() string {
-			initials, _, _ := paletteOf(c).VaultBadge(name())
-			return initials
-		}).Style(
-			s.FontSize(theme.FontInitials),
-			s.FontWeight(s.Semibold),
-			s.NoWrap(true),
-			s.Dynamic(func() s.Attr {
-				_, _, fg := paletteOf(c).VaultBadge(name())
-				return s.TextColor(fg)
-			}),
-		)
-	})
+func samePathPrefix(pathStr, prefix string) bool {
+	if len(pathStr) < len(prefix) {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(pathStr[:len(prefix)], prefix)
+	}
+	return pathStr[:len(prefix)] == prefix
 }
 
 func renderFileTree(proj *Projection) {
@@ -590,19 +551,164 @@ func renderFileKindIcon(fileName string, size float32) {
 func renderSidebarFooter(proj *Projection) {
 	c := ui.Current()
 	settingsKey := ui.ShortcutText(ui.Cmd, ui.KeyComma)
-	ui.Column().Style(
+	ui.Row().Style(
 		s.Width(s.Fill),
+		s.Height(theme.SidebarFooterH),
 		s.NoShrink(true),
-		s.Padding(4, 8, 8, 8),
+		s.Padding(2, 8, 6, 8),
 		s.Gap(4),
+		s.Align(s.Center),
 	).Children(func() {
-		ui.Box().Style(s.Width(s.Fill), s.Padding(0, 6)).Children(func() {
-			ui.Box().Style(
-				s.Width(s.Fill),
-				s.Height(1),
-				s.Dynamic(func() s.Attr { return s.Background(paletteOf(c).Separator) }),
+		// 左侧：纯净知识库名称 + 双向切换符（常态 text_muted 与右侧齿轮明度平衡，点击向上弹出列表）。
+		var switcherBtn ui.Element
+		switcherBtn = ui.ButtonBase().
+			Label("切换知识库").
+			OnClick(func() {
+				proj.VaultMenuOpen.Set(!proj.VaultMenuOpen.Peek())
+			}).
+			Style(
+				s.Grow(1),
+				s.MinWidth(0),
+				s.NoShrink(false),
+				s.Shrink(1),
+				s.Height(26),
+				s.Padding(0, 6, 0, 8),
+				s.Gap(5),
+				s.Radius(theme.RadiusRow),
+				s.Justify(s.Start),
+				s.Align(s.Center),
+				s.TextColor(s.Palette.TextMuted),
+				s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
+				s.Pressed(s.Background(s.Palette.SurfacePressed)),
+				s.Dynamic(func() s.Attr {
+					if proj.VaultMenuOpen.Get() {
+						return s.Of(s.Background(paletteOf(c).Hover), s.TextColor(s.Palette.Text))
+					}
+					return s.Attr{}
+				}),
+			).
+			Children(func() {
+				ui.Text(proj.VaultName).Style(
+					s.FontSize(theme.FontUIRegular),
+					s.FontWeight(s.Medium),
+					s.SingleLine(true),
+					s.MinWidth(0),
+				)
+				ui.Icon(theme.IconChevronsUpDown.StaticSVG()).Style(
+					s.Width(12),
+					s.Height(12),
+					s.TextColor(s.Palette.TextMuted),
+					s.NoShrink(true),
+				)
+			})
+
+		ui.Popover(switcherBtn, proj.VaultMenuOpen, func(panel ui.Element) {
+			panel.Style(
+				s.Width(252),
+				s.Padding(6),
+				s.Gap(2),
+				s.Radius(theme.RadiusPopup),
+				s.Dynamic(func() s.Attr {
+					p := paletteOf(c)
+					return s.Of(
+						s.Background(p.Popup),
+						s.BorderWidth(1),
+						s.BorderColor(p.PopupBorder),
+						s.Shadow(s.BoxShadow{Y: 6, Blur: 18, Color: p.Shadow}),
+					)
+				}),
 			)
-		})
+			ui.Text("切换知识库").Style(
+				s.FontSize(theme.FontUISmall),
+				s.TextColor(s.Palette.TextMuted),
+				s.Padding(4, 8, 6, 8),
+			)
+
+			ui.ScrollView().Style(
+				s.Width(s.Fill),
+				s.MaxHeight(280),
+			).Children(func() {
+				ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+					ui.For(proj.RecentVaults, func(dir string) string { return dir }, func(dir string) {
+						name := filepath.Base(dir)
+						shortDir := shortenHomePath(dir)
+						isCurrent := func() bool { return proj.VaultRoot.Get() == dir }
+						ui.ButtonBase().
+							Label(name).
+							OnClick(func() {
+								proj.VaultMenuOpen.Set(false)
+								proj.Ctrl.Dispatch(app.OpenVaultCmd{Dir: dir})
+							}).
+							Style(
+								s.Width(s.Fill),
+								s.Padding(6, 8),
+								s.Gap(8),
+								s.Radius(theme.RadiusRow),
+								s.Align(s.Center),
+								s.Justify(s.Start),
+								s.Hover(s.Background(s.Palette.SurfaceHover)),
+								s.Dynamic(func() s.Attr {
+									if isCurrent() {
+										return s.Background(paletteOf(c).CurrentFile)
+									}
+									return s.Attr{}
+								}),
+							).
+							Children(func() {
+								ui.Column().Style(s.Gap(1), s.Grow(1), s.MinWidth(0)).Children(func() {
+									ui.Text(name).Style(
+										s.FontSize(theme.FontUIRegular),
+										s.FontWeight(s.Medium),
+										s.TextColor(s.Palette.Text),
+										s.SingleLine(true),
+									)
+									ui.Text(shortDir).Style(
+										s.FontSize(theme.FontUISmall),
+										s.TextColor(s.Palette.TextMuted),
+										s.SingleLine(true),
+									)
+								})
+								ui.Show(isCurrent, func() {
+									ui.Icon(theme.IconCheck.StaticSVG()).Style(
+										s.Width(13),
+										s.Height(13),
+										s.TextColor(s.Palette.Accent),
+										s.NoShrink(true),
+									)
+								})
+							})
+					})
+				})
+			})
+
+			ui.Box().Style(s.Width(s.Fill), s.Padding(4, 4)).Children(func() {
+				ui.Divider().Style(s.Dynamic(func() s.Attr { return s.Background(paletteOf(c).Separator) }))
+			})
+			ui.ButtonBase().
+				Label("打开其他知识库").
+				OnClick(func() {
+					proj.VaultMenuOpen.Set(false)
+					if proj.Actions.PickVaultFolder != nil {
+						proj.Actions.PickVaultFolder()
+					}
+				}).
+				Style(
+					s.Width(s.Fill),
+					s.Height(28),
+					s.Padding(0, 8),
+					s.Radius(theme.RadiusRow),
+					s.Justify(s.Start),
+					s.Gap(7),
+					s.TextColor(s.Palette.Text),
+					s.Hover(s.Background(s.Palette.SurfaceHover)),
+				).
+				Children(func() {
+					ui.Icon(theme.IconFolderOpen.StaticSVG()).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.TextMuted))
+					ui.Text("打开其他知识库…").Style(s.FontSize(theme.FontUIRegular))
+				})
+		}, ui.Placement{Side: ui.SideTop, Align: s.Start, Offset: 6})
+
+		// 右侧：单枚静默齿轮图标入口（无文字与快捷键噪音，悬停展示 Tooltip）。
 		settingsHovered := ui.NewSignal(false)
 		ui.ButtonBase().
 			Label("设置").
@@ -612,27 +718,23 @@ func renderSidebarFooter(proj *Projection) {
 				openSettingsWindow(proj, "")
 			}).
 			Style(
-				s.Width(s.Fill),
-				s.Height(28),
-				s.Padding(0, 8),
+				s.Width(26),
+				s.Height(26),
+				s.NoShrink(true),
 				s.Radius(theme.RadiusRow),
-				s.Justify(s.SpaceBetween),
 				s.Align(s.Center),
+				s.Justify(s.Center),
 				s.TextColor(s.Palette.TextMuted),
 				s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
 				s.Pressed(s.Background(s.Palette.SurfacePressed)),
 			).
 			Children(func() {
-				ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-					theme.IconSettings.View(theme.IconOptions{
-						Size:       14,
-						Color:      s.Palette.TextMuted,
-						HoverColor: s.Palette.Text,
-						Hovered:    settingsHovered,
-					})
-					ui.Text("设置").Style(s.FontSize(theme.FontUIRegular), s.NoWrap(true))
+				theme.IconSettings.View(theme.IconOptions{
+					Size:       15,
+					Color:      s.Palette.TextMuted,
+					HoverColor: s.Palette.Text,
+					Hovered:    settingsHovered,
 				})
-				ui.Text(settingsKey).Style(s.FontSize(theme.FontUISmall), s.TextColor(s.Palette.TextMuted), s.NoWrap(true))
 			})
 	})
 }

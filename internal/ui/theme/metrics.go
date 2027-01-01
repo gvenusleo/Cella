@@ -11,7 +11,7 @@ const (
 	RadiusIsland      float32 = 10
 	TopBarHeight      float32 = 40
 	TopLeftChromeH    float32 = IslandMargin + TopBarHeight // 46 DIP（顶部 6 DIP 边距 + 40 DIP 顶栏带）
-	SidebarHeaderH    float32 = 32
+	SidebarFooterH    float32 = 40
 	SidebarBtnSize    float32 = 28
 	SidebarBtnGap     float32 = 8
 	ButtonSmall       float32 = 24
@@ -63,7 +63,6 @@ const (
 	LineUIRegular float32 = 1.5
 	FontUISmall   float32 = 12
 	LineUISmall   float32 = 1.4
-	FontInitials  float32 = 10
 	FontProse     float32 = 16
 	LineProse     float32 = 1.75
 	FontMono      float32 = 14

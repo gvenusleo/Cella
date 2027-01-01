@@ -11,7 +11,7 @@ import (
 )
 
 // renderContentIsland 渲染与侧栏岛齐平的无外框内容圆角岛（docs/ui.md §2.1 & §5.2）。
-func renderContentIsland(proj *Projection, titleBar ui.Reader[ui.TitleBar], effectiveSidebarOpen *ui.Memo[bool]) {
+func renderContentIsland(proj *Projection, titleBar ui.Reader[ui.TitleBar], sidebarSlotW *ui.Memo[float32]) {
 	ui.Column().Style(
 		s.Grow(1),
 		s.MinWidth(0),
@@ -19,13 +19,13 @@ func renderContentIsland(proj *Projection, titleBar ui.Reader[ui.TitleBar], effe
 		s.Radius(theme.RadiusIsland),
 		s.Background(s.Palette.Surface),
 	).Children(func() {
-		renderContentTopBar(proj, titleBar, effectiveSidebarOpen)
+		renderContentTopBar(proj, titleBar, sidebarSlotW)
 		renderStatusBanners(proj)
 		renderDocumentArea(proj)
 	})
 }
 
-func renderContentTopBar(proj *Projection, titleBar ui.Reader[ui.TitleBar], effectiveSidebarOpen *ui.Memo[bool]) {
+func renderContentTopBar(proj *Projection, titleBar ui.Reader[ui.TitleBar], sidebarSlotW *ui.Memo[float32]) {
 	c := ui.Current()
 	suppressTabChange := false
 	// 顶栏与正文共享 card 底色，下方不绘制横贯分隔线，使写作视野浑然一体（参考 Winc）。
@@ -37,12 +37,10 @@ func renderContentTopBar(proj *Projection, titleBar ui.Reader[ui.TitleBar], effe
 		s.Gap(theme.TabGap),
 		s.Dynamic(func() s.Attr {
 			tb := titleBar.Get()
-			leftPad := theme.TabInset
-			if !effectiveSidebarOpen.Get() {
-				// 侧栏收起时，顶栏左端自动留出红绿灯与固定侧栏按钮的避让宽度。
-				btnRight := sidebarButtonLeft(tb) + theme.SidebarBtnSize
-				leftPad = max(leftPad, btnRight+theme.SidebarBtnGap-theme.IslandMargin)
-			}
+			// 对齐 Winc：基于内容岛实时左缘连续计算避让边距，侧栏滑动途中标签平滑让出固定侧栏按钮，零跳变。
+			mainX := theme.IslandMargin + sidebarSlotW.Get()
+			btnRight := sidebarButtonLeft(tb) + theme.SidebarBtnSize
+			leftPad := max(theme.TabInset, btnRight+theme.SidebarBtnGap-mainX)
 			rightPad := float32(8)
 			if tb.Right > 0 {
 				rightPad = max(rightPad, tb.Right+6-theme.IslandMargin)
@@ -504,27 +502,14 @@ func renderInlineBanner(isErr bool, msg func() string, actions func()) {
 }
 
 func bannerBtn(label string, onClick func()) {
-	c := ui.Current()
-	ui.ButtonBase().
-		Label(label).
+	ui.Button(label).
 		OnClick(onClick).
 		Style(
 			s.Height(theme.ButtonSmall),
 			s.Padding(0, 10),
 			s.Radius(theme.RadiusRow),
-			s.TextColor(s.Palette.Text),
 			s.FontSize(theme.FontUISmall),
-			s.NoWrap(true),
-			s.Hover(s.Background(s.Palette.SurfaceHover)),
-			s.Pressed(s.Background(s.Palette.SurfacePressed)),
-			s.Dynamic(func() s.Attr {
-				p := paletteOf(c)
-				return s.Of(s.Background(p.Card), s.BorderWidth(1), s.BorderColor(p.Border))
-			}),
-		).
-		Children(func() {
-			ui.Text(label)
-		})
+		)
 }
 
 func renderDocumentArea(proj *Projection) {

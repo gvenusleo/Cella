@@ -94,19 +94,20 @@ type Projection struct {
 	PromptTitle *ui.Signal[string]
 	PromptMsg   *ui.Signal[string]
 
-	// 轻量级界面本地弹层与检索状态（文件树过滤、⌘P 快速打开、重命名、新建文件夹、Vault 切换下拉）。
-	TreeFilterOpen  *ui.Signal[bool]
-	TreeFilterQuery *ui.Signal[string]
-	PickerOpen      *ui.Signal[bool]
-	PickerQuery     *ui.Signal[string]
-	PickerSelected  *ui.Signal[int]
-	VaultMenuOpen   *ui.Signal[bool]
-	RenameOpen      *ui.Signal[bool]
-	RenameOldPath   *ui.Signal[string]
-	RenameDraft     *ui.Signal[string]
-	NewFolderOpen   *ui.Signal[bool]
-	NewFolderParent *ui.Signal[string]
-	NewFolderDraft  *ui.Signal[string]
+	// 轻量级界面本地弹层与检索状态（文件树过滤、更多操作菜单、⌘P 快速打开、重命名、新建文件夹、Vault 切换下拉）。
+	TreeFilterOpen     *ui.Signal[bool]
+	TreeFilterQuery    *ui.Signal[string]
+	treeFilterFocusSeq *ui.Signal[uint64]
+	SidebarMoreOpen    *ui.Signal[bool]
+	PickerOpen         *ui.Signal[bool]
+	PickerQuery        *ui.Signal[string]
+	VaultMenuOpen      *ui.Signal[bool]
+	RenameOpen         *ui.Signal[bool]
+	RenameOldPath      *ui.Signal[string]
+	RenameDraft        *ui.Signal[string]
+	NewFolderOpen      *ui.Signal[bool]
+	NewFolderParent    *ui.Signal[string]
+	NewFolderDraft     *ui.Signal[string]
 }
 
 // NewProjection 创建并完成首次状态投影，同时订阅 Controller 变更通知。
@@ -169,18 +170,19 @@ func NewProjection(ctrl *app.Controller, views *ViewRegistry, actions Actions) *
 		PromptTitle: ui.NewSignal(""),
 		PromptMsg:   ui.NewSignal(""),
 
-		TreeFilterOpen:  ui.NewSignal(false),
-		TreeFilterQuery: ui.NewSignal(""),
-		PickerOpen:      ui.NewSignal(false),
-		PickerQuery:     ui.NewSignal(""),
-		PickerSelected:  ui.NewSignal(0),
-		VaultMenuOpen:   ui.NewSignal(false),
-		RenameOpen:      ui.NewSignal(false),
-		RenameOldPath:   ui.NewSignal(""),
-		RenameDraft:     ui.NewSignal(""),
-		NewFolderOpen:   ui.NewSignal(false),
-		NewFolderParent: ui.NewSignal(""),
-		NewFolderDraft:  ui.NewSignal(""),
+		TreeFilterOpen:     ui.NewSignal(false),
+		TreeFilterQuery:    ui.NewSignal(""),
+		treeFilterFocusSeq: ui.NewSignal(uint64(0)),
+		SidebarMoreOpen:    ui.NewSignal(false),
+		PickerOpen:         ui.NewSignal(false),
+		PickerQuery:        ui.NewSignal(""),
+		VaultMenuOpen:      ui.NewSignal(false),
+		RenameOpen:         ui.NewSignal(false),
+		RenameOldPath:      ui.NewSignal(""),
+		RenameDraft:        ui.NewSignal(""),
+		NewFolderOpen:      ui.NewSignal(false),
+		NewFolderParent:    ui.NewSignal(""),
+		NewFolderDraft:     ui.NewSignal(""),
 	}
 	ctrl.OnChange(p.Sync)
 	p.Sync()
@@ -190,6 +192,23 @@ func NewProjection(ctrl *app.Controller, views *ViewRegistry, actions Actions) *
 // HasModalOverlay 报告主窗口当前是否存在会阻塞常规文档动作的模态弹层。
 func (p *Projection) HasModalOverlay() bool {
 	return p.PromptOpen.Peek() || p.RenameOpen.Peek() || p.NewFolderOpen.Peek() || p.PickerOpen.Peek()
+}
+
+// DismissSidebarPopups 关闭锚定在侧栏上的非模态菜单与知识库切换弹层，
+// 避免侧栏收起或打开模态框后浮层悬空残留，或在侧栏重开时复活。
+func (p *Projection) DismissSidebarPopups() {
+	p.SidebarMoreOpen.Set(false)
+	p.VaultMenuOpen.Set(false)
+}
+
+// OpenTreeFilter 展开侧栏（若已收起）、打开文件树过滤条并请求聚焦过滤输入框。
+func (p *Projection) OpenTreeFilter() {
+	p.DismissSidebarPopups()
+	if !p.SidebarOpen.Peek() {
+		p.Ctrl.Dispatch(app.ToggleSidebarCmd{})
+	}
+	p.TreeFilterOpen.Set(true)
+	p.treeFilterFocusSeq.Set(p.treeFilterFocusSeq.Peek() + 1)
 }
 
 // ToggleSourceMode 在当前活动 Markdown 文档的所见即所得与纯源码视图间切换（⌘/），共享同一 Buffer 与撤销栈。
@@ -226,9 +245,9 @@ func (p *Projection) Sync() {
 		p.NewFolderParent.Set("")
 		p.NewFolderDraft.Set("")
 		p.VaultMenuOpen.Set(false)
+		p.SidebarMoreOpen.Set(false)
 		p.PickerOpen.Set(false)
 		p.PickerQuery.Set("")
-		p.PickerSelected.Set(0)
 		p.TreeFilterOpen.Set(false)
 		p.TreeFilterQuery.Set("")
 		p.ExpandedDirs.Clear()
