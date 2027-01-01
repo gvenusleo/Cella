@@ -31,7 +31,7 @@ type sessionKey struct {
 type cacheKey struct {
 	blockHash  uint64
 	layoutW    int32 // 精确到 0.5 DIP（乘 2 取整）
-	viewportW  int32 // 纳入视口宽，保障居中列位置与宽表溢白随窗口尺寸同步失效
+	viewportW  int32 // 仅含表格的块纳入视口宽，保障宽表溢白同步，其余块按列宽复用并平移 colX
 	themeGen   uint64
 	fontGen    uint64
 	assetGen   uint64
