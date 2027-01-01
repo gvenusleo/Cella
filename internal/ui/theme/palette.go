@@ -52,6 +52,19 @@ type Palette struct {
 	Shadow            s.Color
 	FileIconMd        s.Color
 	FileIconPlain     s.Color
+	MdBorder          s.Color
+	CodeBg            s.Color
+	CodeInlineBg      s.Color
+	QuoteBar          s.Color
+	TableHeaderBg     s.Color
+	TableFrame        s.Color
+	TableLine         s.Color
+	Caret             s.Color
+	AlertNote         s.Color
+	AlertTip          s.Color
+	AlertImportant    s.Color
+	AlertWarning      s.Color
+	AlertCaution      s.Color
 	Badges            [10][2]s.Color
 }
 
@@ -266,6 +279,20 @@ func derivePalette(p Palette) Palette {
 		p.Shadow = s.RGBA(0, 0, 0, 0.14)
 		p.FileIconMd = s.Hex("#3E70B8")
 		p.FileIconPlain = p.TextMuted
+		// 以下 Markdown 排印与警示色严格对齐 Winc（winc-typeset/src/lib.rs & winc-theme）。
+		p.MdBorder = p.Text.Alpha(0.16)
+		p.CodeBg = p.Text.Alpha(0.04)
+		p.CodeInlineBg = p.Text.Alpha(0.08)
+		p.QuoteBar = p.MdBorder
+		p.TableHeaderBg = p.Text.Alpha(0.04)
+		p.TableFrame = p.Text.Alpha(0.11)
+		p.TableLine = p.Text.Alpha(0.07)
+		p.Caret = black
+		p.AlertNote = s.Hex("#0969DA")
+		p.AlertTip = s.Hex("#1A7F37")
+		p.AlertImportant = s.Hex("#8250DF")
+		p.AlertWarning = s.Hex("#9A6700")
+		p.AlertCaution = s.Hex("#D1242F")
 		p.Badges = badgesLight
 		return p
 	}
@@ -292,6 +319,19 @@ func derivePalette(p Palette) Palette {
 	p.Shadow = s.RGBA(0, 0, 0, 0.45)
 	p.FileIconMd = s.Hex("#78AEF2")
 	p.FileIconPlain = p.TextMuted
+	p.MdBorder = p.Text.Alpha(0.20)
+	p.CodeBg = p.Text.Alpha(0.05)
+	p.CodeInlineBg = p.Text.Alpha(0.12)
+	p.QuoteBar = p.MdBorder
+	p.TableHeaderBg = p.Text.Alpha(0.06)
+	p.TableFrame = p.Text.Alpha(0.14)
+	p.TableLine = p.Text.Alpha(0.09)
+	p.Caret = white.Mix(p.Text, 0.40)
+	p.AlertNote = s.Hex("#4493F8")
+	p.AlertTip = s.Hex("#3FB950")
+	p.AlertImportant = s.Hex("#AB7DF8")
+	p.AlertWarning = s.Hex("#D29922")
+	p.AlertCaution = s.Hex("#F85149")
 	p.Badges = badgesDark
 	return p
 }

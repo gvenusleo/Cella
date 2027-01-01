@@ -12,6 +12,7 @@ import (
 
 	"cella/internal/app"
 	"cella/internal/core/config"
+	"cella/internal/core/text"
 	"cella/internal/core/vault"
 )
 
@@ -472,4 +473,147 @@ func TestRootReplacementBlocksTrashAndWatchDuringSaveReconciles(t *testing.T) {
 	if _, err := os.Stat(innocent); err != nil {
 		t.Fatalf("innocent file in replaced directory was touched: %v", err)
 	}
+}
+
+func TestFineGrainedChangesUndoRedoAndComposingPausesAutoSave(t *testing.T) {
+	vaultDir := t.TempDir()
+	docFile := filepath.Join(vaultDir, "note.md")
+	if err := os.WriteFile(docFile, []byte("hello world"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu            sync.Mutex
+		pendingTimers []func()
+		blockNextSave atomic.Bool
+		saveWritten   = make(chan struct{}, 1)
+		releaseSave   = make(chan struct{})
+	)
+	host := newTestHost()
+	ctrl := app.NewController(host, app.Options{
+		RegistryPath:  filepath.Join(t.TempDir(), "vaults.json"),
+		AutoSaveDelay: 10 * time.Millisecond,
+		SaveFunc: func(v *vault.Vault, docPath string, data []byte, expected *vault.FileStamp) (vault.FileStamp, error) {
+			st, err := v.SaveText(docPath, data, expected)
+			if err == nil && blockNextSave.CompareAndSwap(true, false) {
+				// 模拟写盘刚落盘即被外部进程覆写，同时阻塞回执以复现 S01 并发窗口。
+				_ = os.WriteFile(docFile, []byte("external tail"), 0o600)
+				saveWritten <- struct{}{}
+				<-releaseSave
+			}
+			return st, err
+		},
+		AfterFunc: func(_ time.Duration, fn func()) func() {
+			mu.Lock()
+			idx := len(pendingTimers)
+			pendingTimers = append(pendingTimers, fn)
+			mu.Unlock()
+			return func() {
+				mu.Lock()
+				pendingTimers[idx] = nil
+				mu.Unlock()
+			}
+		},
+	})
+	if !ctrl.TryOpenInitialVault(vaultDir) {
+		t.Fatal("TryOpenInitialVault failed")
+	}
+	t.Cleanup(func() { ctrl.RequestQuit(true) })
+
+	ctrl.Dispatch(app.OpenDocCmd{DocPath: "note.md"})
+	host.drainUntil(t, func() bool { return ctrl.Session("note.md") != nil })
+	sess := ctrl.Session("note.md")
+
+	// 1. 进入 IME 组字态后提交中间改动：自动保存必须暂停，触发全部挂起定时器也不应落盘。
+	ctrl.Dispatch(app.SetDocComposingCmd{DocPath: "note.md", Composing: true})
+	ctrl.Dispatch(app.ApplyDocChangesCmd{
+		DocPath:   "note.md",
+		Changes:   []text.Change{{Start: 6, End: 11, Insert: "zhong"}},
+		BeforeSel: text.Selection{Anchor: 6, Head: 11},
+		AfterSel:  text.Caret(11),
+		Merge:     text.MergeNone,
+	})
+	mu.Lock()
+	for _, fn := range pendingTimers {
+		if fn != nil {
+			fn()
+		}
+	}
+	mu.Unlock()
+	if sess.Saving {
+		t.Fatal("auto-save should stay paused while Composing == true")
+	}
+
+	// 2. 模拟 GTK/IMM32 紧随其后的 ReplaceText 合并为单个撤销单元，并结束组字恢复自动保存。
+	ctrl.Dispatch(app.ApplyDocChangesCmd{
+		DocPath:          "note.md",
+		Changes:          []text.Change{{Start: 6, End: 11, Insert: "中文"}},
+		BeforeSel:        text.Caret(11),
+		AfterSel:         text.Caret(6 + len("中文")),
+		Merge:            text.MergeNone,
+		CoalescePrevUndo: true,
+	})
+	ctrl.Dispatch(app.SetDocComposingCmd{DocPath: "note.md", Composing: false})
+
+	mu.Lock()
+	timers := append([]func(){}, pendingTimers...)
+	mu.Unlock()
+	for _, fn := range timers {
+		if fn != nil {
+			fn()
+		}
+	}
+	host.drainUntil(t, func() bool { return !sess.Dirty() && !sess.Saving })
+	data, err := os.ReadFile(docFile)
+	if err != nil || string(data) != "hello 中文" {
+		t.Fatalf("persisted disk = %q (err=%v), want %q", string(data), err, "hello 中文")
+	}
+
+	// 3. 单次撤销直接还原至原始 "hello world"，重做再回到 "hello 中文"。
+	ctrl.Dispatch(app.UndoDocCmd{DocPath: "note.md"})
+	if sess.Buf.String() != "hello world" {
+		t.Fatalf("after single Undo, buf = %q, want %q", sess.Buf.String(), "hello world")
+	}
+	ctrl.Dispatch(app.RedoDocCmd{DocPath: "note.md"})
+	if sess.Buf.String() != "hello 中文" {
+		t.Fatalf("after Redo, buf = %q, want %q", sess.Buf.String(), "hello 中文")
+	}
+
+	// 4. 回归 S01：保存进行中叠加 IME 组字并收到外部监听变更，若组字先于保存回执结束，
+	//    watchDirty 必须保留至保存完成后触发对账，绝不静默丢弃保存收尾阶段的外部修改。
+	host.drainUntil(t, func() bool {
+		host.mu.Lock()
+		ok := host.watchBatch != nil
+		host.mu.Unlock()
+		return ok
+	})
+	emitWatch := func(path string) {
+		host.mu.Lock()
+		fn := host.watchBatch
+		host.mu.Unlock()
+		fn([]app.WatchChange{{Op: app.WatchWrite, Path: path}}, false)
+	}
+
+	blockNextSave.Store(true)
+	ctrl.Dispatch(app.ApplyDocChangesCmd{
+		DocPath:   "note.md",
+		Changes:   []text.Change{{Start: sess.Buf.Len(), End: sess.Buf.Len(), Insert: "!"}},
+		BeforeSel: text.Caret(sess.Buf.Len()),
+		AfterSel:  text.Caret(sess.Buf.Len() + 1),
+		Merge:     text.MergeNone,
+	})
+	ctrl.Dispatch(app.SaveDocCmd{DocPath: "note.md"})
+	<-saveWritten
+	if !sess.Saving {
+		t.Fatal("expected sess.Saving == true while save receipt is blocked")
+	}
+	ctrl.Dispatch(app.SetDocComposingCmd{DocPath: "note.md", Composing: true})
+	emitWatch("note.md")
+	// 同步消化监听事件投递到主线程的队列项（此时 Saving && Composing 同时为真）。
+	host.drainUntil(t, func() bool { return len(host.posts) == 0 })
+	// 组字先于保存回执结束：不得提前清空 watchDirty。
+	ctrl.Dispatch(app.SetDocComposingCmd{DocPath: "note.md", Composing: false})
+	close(releaseSave)
+	// 保存回执到达后必须触发延迟对账，识别到外部修改并静默重载 "external tail"。
+	host.drainUntil(t, func() bool { return !sess.Saving && sess.Buf.String() == "external tail" })
 }

@@ -54,10 +54,20 @@ func platformShortcuts() []shortcutEntry {
 		{"窗口与导航", "打开设置窗口", "cmd+, ctrl+, ⌘,", []string{cmdCap, ","}},
 		{"文档与标签", "新建笔记", "cmd+n ctrl+n ⌘n", []string{cmdCap, "N"}},
 		{"文档与标签", "保存当前文档", "cmd+s ctrl+s ⌘s", []string{cmdCap, "S"}},
+		{"文档与标签", "切换源码模式", "cmd+/ ctrl+/ ⌘/ markdown source", []string{cmdCap, "/"}},
 		{"文档与标签", "关闭当前标签", "cmd+w ctrl+w ⌘w", []string{cmdCap, "W"}},
 		{"文档与标签", "切换上一标签", "cmd+shift+[ ctrl+shift+[ ⌘⇧[", []string{cmdCap, shiftCap, "["}},
 		{"文档与标签", "切换下一标签", "cmd+shift+] ctrl+shift+] ⌘⇧]", []string{cmdCap, shiftCap, "]"}},
 		{"文档与标签", "按序号切换标签", "cmd+1 cmd+9 ctrl+1 ⌘1 ⌘9", []string{cmdCap, "1–9"}},
+		{"Markdown 编辑", "加粗", "cmd+b ctrl+b ⌘b bold strong", []string{cmdCap, "B"}},
+		{"Markdown 编辑", "斜体", "cmd+i ctrl+i ⌘i italic emphasis", []string{cmdCap, "I"}},
+		{"Markdown 编辑", "行内代码", "cmd+e ctrl+e ⌘e code inline", []string{cmdCap, "E"}},
+		{"Markdown 编辑", "删除线", "cmd+shift+x ctrl+shift+x ⌘⇧x strike", []string{cmdCap, shiftCap, "X"}},
+		{"Markdown 编辑", "插入链接", "cmd+k ctrl+k ⌘k link", []string{cmdCap, "K"}},
+		{"Markdown 编辑", "段内换行 / 单元格换行", "shift+enter ⇧↩ soft break", []string{shiftCap, "↩"}},
+		{"Markdown 编辑", "切换待办 / 跳出代码块 / 表格插行", "cmd+enter ⌘↩ task code table", []string{cmdCap, "↩"}},
+		{"Markdown 编辑", "列表缩进 / 表格下一格", "tab indent table next", []string{"Tab"}},
+		{"Markdown 编辑", "列表退层 / 表格上一格", "shift+tab ⇧tab outdent table prev", []string{shiftCap, "Tab"}},
 	}
 }
 

@@ -41,6 +41,10 @@ type DocSession struct {
 	autoSaveStopper func()
 	watchDirty      bool // 保存进行期间收到该路径文件监听事件时置位，写盘收口后补做一次对账
 	FileOpLocked    bool // 重命名/移动/废纸篓系统调用在途期间只读锁定，避免界面与磁盘分叉
+	Composing       bool // IME 组字进行中：暂停自动保存，避免落盘尚未确认的中间拼音串
+
+	LastTx    text.Transaction // 最近一次细粒度编辑/撤销/重做提交的事务，供编辑器增量解析与选区同步
+	LastTxSeq uint64           // 单调递增事务序号，区分全量重载（LastTxSeq==0）与增量提交
 }
 
 // Dirty 报告文档当前是否存在未落盘的内存修改。

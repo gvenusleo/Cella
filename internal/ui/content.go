@@ -318,6 +318,29 @@ func renderContentTopBar(proj *Projection, titleBar ui.Reader[ui.TitleBar], effe
 			s.Height(s.Fill),
 		)
 
+		// 纯源码模式极简返回提示胶囊：仅在 ⌘/ 切入源码视图时浮现，平时零常驻按钮噪音。
+		ui.Show(proj.SourceMode, func() {
+			ui.ButtonBase().
+				Label("退出源码模式").
+				Tooltip("切回所见即所得  "+ui.ShortcutText(ui.Cmd, ui.KeySlash)).
+				OnClick(func() {
+					proj.ToggleSourceMode()
+				}).
+				Style(
+					s.Height(theme.TabHeight),
+					s.Padding(0, 8),
+					s.Radius(theme.RadiusRow),
+					s.Align(s.Center),
+					s.NoShrink(true),
+					s.TextColor(s.Palette.TextMuted),
+					s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
+					s.Pressed(s.Background(s.Palette.SurfacePressed)),
+				).
+				Children(func() {
+					ui.Text("源码").Style(s.FontSize(theme.FontUISmall), s.NoWrap(true))
+				})
+		})
+
 		// 右侧轻操作：仅在文档有未保存修改时显示极简保存按钮。
 		ui.Show(func() bool {
 			return proj.ActiveDocPath.Get() != "" && proj.ActiveDocDirty.Get()

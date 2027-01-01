@@ -120,7 +120,9 @@ type Controller struct {
 	pending      *pendingAction
 	closingNow   bool
 
-	listeners []func()
+	listeners     []func()
+	nextCommitter uint64
+	committers    map[uint64]func()
 }
 
 // NewController 创建应用控制器并加载系统最近 Vault 列表。
@@ -159,6 +161,7 @@ func NewController(host Host, opts Options) *Controller {
 		loading:      make(map[string]bool),
 		loadErrs:     make(map[string]string),
 		settingsTab:  "general",
+		committers:   make(map[uint64]func()),
 	}
 	return c
 }
@@ -167,6 +170,33 @@ func NewController(host Host, opts Options) *Controller {
 func (c *Controller) OnChange(fn func()) {
 	if fn != nil {
 		c.listeners = append(c.listeners, fn)
+	}
+}
+
+// RegisterInputCommitter 注册活动输入提交回调（供编辑视图在挂载期把未上屏 IME 组字同步落盘），
+// 返回注销函数供视图卸载时调用。
+func (c *Controller) RegisterInputCommitter(fn func()) func() {
+	if fn == nil {
+		return func() {}
+	}
+	c.nextCommitter++
+	id := c.nextCommitter
+	c.committers[id] = fn
+	return func() {
+		delete(c.committers, id)
+	}
+}
+
+func (c *Controller) commitActiveInput() {
+	if len(c.committers) == 0 {
+		return
+	}
+	fns := make([]func(), 0, len(c.committers))
+	for _, fn := range c.committers {
+		fns = append(fns, fn)
+	}
+	for _, fn := range fns {
+		fn()
 	}
 }
 
@@ -219,6 +249,7 @@ func (c *Controller) Dispatch(cmd Command) {
 	case RevealDocCmd:
 		c.revealDoc(m.DocPath)
 	case ActivateTabCmd:
+		c.commitActiveInput()
 		if c.ws.ActivateTab(m.PaneID, m.TabID) {
 			if p := c.ws.FindPane(m.PaneID); p != nil {
 				if tab := p.ActiveTab(); tab != nil {
@@ -239,6 +270,14 @@ func (c *Controller) Dispatch(cmd Command) {
 		}
 	case EditDocTextCmd:
 		c.editDocText(m.DocPath, m.NewText)
+	case ApplyDocChangesCmd:
+		c.applyDocChanges(m)
+	case UndoDocCmd:
+		c.undoDoc(m.DocPath)
+	case RedoDocCmd:
+		c.redoDoc(m.DocPath)
+	case SetDocComposingCmd:
+		c.setDocComposing(m.DocPath, m.Composing)
 	case SaveDocCmd:
 		c.saveDocManual(m.DocPath)
 	case ResolveConflictCmd:
@@ -256,7 +295,7 @@ func (c *Controller) Dispatch(cmd Command) {
 			}
 		} else {
 			for _, s := range c.sessions {
-				if s.Dirty() && !s.Saving && s.Conflict == ConflictNone {
+				if s.Dirty() && !s.Saving && s.Conflict == ConflictNone && !s.Composing {
 					c.scheduleAutoSave(s, c.opts.AutoSaveDelay)
 				}
 			}
@@ -361,7 +400,7 @@ func (c *Controller) Apply(ev Event) {
 			return
 		}
 		s.autoSaveStopper = nil
-		if s.Dirty() && !s.Saving && s.Conflict == ConflictNone {
+		if s.Dirty() && !s.Saving && s.Conflict == ConflictNone && !s.Composing {
 			c.startSave(s)
 		}
 
@@ -412,6 +451,7 @@ func (c *Controller) requestCloseOrQuit(kind PendingKind, sessionEnding bool) bo
 		return false
 	}
 
+	c.commitActiveInput()
 	dirty := c.dirtyOrSavingSessions(nil)
 	if len(dirty) == 0 {
 		c.persistVaultStateSync()
@@ -444,6 +484,7 @@ func (c *Controller) SettingsTab() string                { return c.settingsTab 
 func (c *Controller) LastError() string                  { return c.lastError }
 func (c *Controller) RootMoved() bool                    { return c.rootMoved }
 func (c *Controller) Session(docPath string) *DocSession { return c.sessions[docPath] }
+func (c *Controller) HasSession(id SessionID) bool       { return c.byID[id] != nil }
 func (c *Controller) IsLoading(docPath string) bool      { return c.loading[docPath] }
 func (c *Controller) LoadError(docPath string) string    { return c.loadErrs[docPath] }
 
@@ -494,6 +535,7 @@ func (c *Controller) requestSwitchVault(dir string) {
 		c.notify()
 		return
 	}
+	c.commitActiveInput()
 	dirty := c.dirtyOrSavingSessions(nil)
 	if len(dirty) == 0 {
 		if err := c.openVaultImmediate(dir); err != nil {
@@ -739,6 +781,9 @@ func (c *Controller) openDoc(paneID workspace.PaneID, docPath string) {
 	if paneID == 0 {
 		paneID = c.ws.ActivePane
 	}
+	if c.ActiveDocPath() != cleaned || paneID != c.ws.ActivePane {
+		c.commitActiveInput()
+	}
 	if _, _, err := c.ws.OpenTab(paneID, cleaned); err != nil {
 		c.setError(fmt.Sprintf("无法打开标签：%v", err))
 		return
@@ -787,8 +832,8 @@ func (c *Controller) applyDocLoaded(e DocLoadedEvent) {
 
 	if e.IsReload {
 		s := c.byID[e.SessionID]
-		// 重载期间若文档已重命名、进入保存/文件操作或产生新输入，拒绝用过期读盘内容覆写内存。
-		if s == nil || s.DocPath != e.DocPath || s.Buf == nil || s.Saving || s.FileOpLocked || s.Buf.Revision() != e.ExpectedRev {
+		// 重载期间若文档已重命名、进入保存/文件操作、开始新组字或产生新输入，拒绝用过期读盘内容覆写内存。
+		if s == nil || s.DocPath != e.DocPath || s.Buf == nil || s.Saving || s.FileOpLocked || s.Composing || s.Buf.Revision() != e.ExpectedRev {
 			return
 		}
 		stampCopy := e.Stamp
@@ -801,6 +846,9 @@ func (c *Controller) applyDocLoaded(e DocLoadedEvent) {
 		s.RecreateOnly = false
 		s.SaveErr = ""
 		s.RetryBackoff = 0
+		s.Composing = false
+		s.LastTx = text.Transaction{}
+		s.LastTxSeq = 0
 		s.stopAutoSave()
 		c.notify()
 		return
@@ -830,6 +878,17 @@ func (c *Controller) applyDocLoaded(e DocLoadedEvent) {
 	c.notify()
 }
 
+func (c *Controller) finishDocMutation(s *DocSession, tx text.Transaction, recordTx bool) {
+	if recordTx {
+		s.LastTx = tx
+		s.LastTxSeq++
+	}
+	if c.cfg.Editor.AutoSave && !s.Saving && s.Conflict == ConflictNone && !s.Composing {
+		c.scheduleAutoSave(s, c.opts.AutoSaveDelay)
+	}
+	c.notify()
+}
+
 func (c *Controller) editDocText(docPath, newText string) {
 	s := c.sessions[docPath]
 	if s == nil || s.Buf == nil {
@@ -847,7 +906,7 @@ func (c *Controller) editDocText(docPath, newText string) {
 	}
 	start, oldEnd, insert := minimalTextDiff(cur, normNew)
 	// 步骤 2 过渡纯文本视图由 TextArea 托管撤销栈，此处仅以最小区间更新 Buffer，避免每键堆叠整篇历史快照。
-	_, err := text.ApplyChanges(
+	tx, err := text.ApplyChanges(
 		s.Buf,
 		[]text.Change{{Start: start, End: oldEnd, Insert: insert}},
 		text.Caret(oldEnd),
@@ -858,10 +917,91 @@ func (c *Controller) editDocText(docPath, newText string) {
 	if err != nil {
 		return
 	}
-	if c.cfg.Editor.AutoSave && !s.Saving && s.Conflict == ConflictNone {
+	// 纯文本视图绕过 s.History 直接改写 Buffer，重置不兼容的旧事务栈以免切换回富编辑器后撤销错位。
+	if s.History != nil && (s.History.CanUndo() || s.History.CanRedo()) {
+		s.History = text.NewHistory()
+	}
+	c.finishDocMutation(s, tx, false)
+}
+
+func (c *Controller) applyDocChanges(cmd ApplyDocChangesCmd) {
+	docPath := cmd.DocPath
+	if docPath == "" {
+		docPath = c.ActiveDocPath()
+	}
+	s := c.sessions[docPath]
+	if s == nil || s.Buf == nil {
+		return
+	}
+	if s.FileOpLocked {
+		c.notify()
+		return
+	}
+	tx, err := text.ApplyChanges(s.Buf, cmd.Changes, cmd.BeforeSel, cmd.AfterSel, cmd.Merge, time.Now())
+	if err != nil || len(tx.Changes) == 0 {
+		return
+	}
+	if cmd.CoalescePrevUndo {
+		s.History.PushCoalesceLast(tx)
+	} else {
+		s.History.Push(tx)
+	}
+	c.finishDocMutation(s, tx, true)
+}
+
+func (c *Controller) undoDoc(docPath string) {
+	if docPath == "" {
+		docPath = c.ActiveDocPath()
+	}
+	s := c.sessions[docPath]
+	if s == nil || s.Buf == nil || s.FileOpLocked || s.Composing {
+		return
+	}
+	tx, _, ok := s.History.Undo(s.Buf)
+	if !ok {
+		return
+	}
+	c.finishDocMutation(s, tx, true)
+}
+
+func (c *Controller) redoDoc(docPath string) {
+	if docPath == "" {
+		docPath = c.ActiveDocPath()
+	}
+	s := c.sessions[docPath]
+	if s == nil || s.Buf == nil || s.FileOpLocked || s.Composing {
+		return
+	}
+	tx, _, ok := s.History.Redo(s.Buf)
+	if !ok {
+		return
+	}
+	c.finishDocMutation(s, tx, true)
+}
+
+func (c *Controller) setDocComposing(docPath string, composing bool) {
+	if docPath == "" {
+		docPath = c.ActiveDocPath()
+	}
+	s := c.sessions[docPath]
+	if s == nil || s.Composing == composing {
+		return
+	}
+	s.Composing = composing
+	if composing {
+		s.stopAutoSave()
+		return
+	}
+	if s.watchDirty {
+		if !s.Saving {
+			s.watchDirty = false
+			c.checkSessionAgainstDisk(s)
+		}
+		return
+	}
+	if s.Dirty() && c.cfg.Editor.AutoSave && !s.Saving && s.Conflict == ConflictNone {
 		c.scheduleAutoSave(s, c.opts.AutoSaveDelay)
 	}
-	c.notify()
 }
 
 // minimalTextDiff 计算 cur 与 next 之间按合法 UTF-8 边界对齐的最小变更区间，避免全文替换。
@@ -937,6 +1077,7 @@ func (c *Controller) requestRenameOrMove(oldPath, newPath string) {
 		c.toast("请先完成或取消当前待确认操作")
 		return
 	}
+	c.commitActiveInput()
 	oldClean, err := vault.CleanDocPath(oldPath)
 	if err != nil {
 		c.setError(fmt.Sprintf("无效源路径：%v", err))
@@ -1006,6 +1147,7 @@ func (c *Controller) requestTrashDoc(docPath string) {
 		c.toast("请先完成或取消当前待确认操作")
 		return
 	}
+	c.commitActiveInput()
 	cleaned, err := vault.CleanDocPath(docPath)
 	if err != nil {
 		c.setError(fmt.Sprintf("无效路径：%v", err))
@@ -1167,16 +1309,34 @@ func (c *Controller) targetSessionConflict(oldClean, newClean string) (string, b
 }
 
 func (c *Controller) remapSessionPaths(oldPath, newPath string) {
+	resolveKind := func(p string) ext.DocKind {
+		if f, _, ok := c.extReg.SessionFactoryForPath(p); ok {
+			return f.DocKind()
+		}
+		return ext.DocKind("plaintext")
+	}
+	updateSessionKind := func(s *DocSession, np string) {
+		newKind := resolveKind(np)
+		if s.Kind != newKind {
+			s.Kind = newKind
+			// 文档扩展类型变化时清空不兼容的撤销历史，避免切回原编辑器后按旧字节偏移撤销破坏正文。
+			s.History = text.NewHistory()
+			s.LastTx = text.Transaction{}
+			s.LastTxSeq = 0
+		}
+	}
 	prefix := oldPath + "/"
 	updated := make(map[string]*DocSession, len(c.sessions))
 	for k, s := range c.sessions {
 		if k == oldPath {
 			s.DocPath = newPath
+			updateSessionKind(s, newPath)
 			updated[newPath] = s
 			delete(c.loadErrs, k)
 		} else if rest, ok := strings.CutPrefix(k, prefix); ok {
 			np := newPath + "/" + rest
 			s.DocPath = np
+			updateSessionKind(s, np)
 			updated[np] = s
 			delete(c.loadErrs, k)
 		} else {

@@ -15,6 +15,7 @@ import (
 // ---- 单飞串行保存队列、冲突解决与外部监听对账 ----
 
 func (c *Controller) saveDocManual(docPath string) {
+	c.commitActiveInput()
 	if docPath == "" {
 		docPath = c.ActiveDocPath()
 	}
@@ -135,11 +136,11 @@ func (c *Controller) applySaveResult(e SaveResultEvent) {
 		s.SaveErr = ""
 		s.RetryBackoff = 0
 
-		// 若写盘期间又有新编辑，立即串联下一轮保存；否则先补做期间收到的监听对账再推进挂起操作。
-		if s.Dirty() {
+		// 若写盘期间又有新编辑且不在 IME 组字中，立即串联下一轮保存；否则先补做期间收到的监听对账再推进挂起操作。
+		if s.Dirty() && !s.Composing {
 			c.startSave(s)
 		} else {
-			if s.watchDirty {
+			if s.watchDirty && !s.Composing {
 				s.watchDirty = false
 				c.checkSessionAgainstDisk(s)
 			}
@@ -169,7 +170,7 @@ func (c *Controller) applySaveResult(e SaveResultEvent) {
 		s.stopAutoSave()
 	default:
 		s.SaveErr = e.Err.Error()
-		if s.watchDirty {
+		if s.watchDirty && !s.Composing {
 			s.watchDirty = false
 			c.checkSessionAgainstDisk(s)
 		}
@@ -200,6 +201,10 @@ func (c *Controller) resolveConflict(docPath string, action ConflictAction) {
 	case ConflictReload:
 		if s.Buf == nil {
 			return
+		}
+		// 发起重载前先结束旧组字，确保重载期间新启动的组字能在回执阶段被准确识别并保护。
+		if s.Composing {
+			c.commitActiveInput()
 		}
 		scope := c.scope
 		sid := s.ID
@@ -288,8 +293,8 @@ func (c *Controller) applyWatchBatch(e WatchBatchEvent) {
 				continue
 			}
 			checked[cleaned] = true
-			if s.Saving {
-				// 写盘期间暂缓对账，待保存收口后补核一次，避免漏掉写盘收尾窗口内的外部改动。
+			if s.Saving || s.Composing {
+				// 写盘或 IME 组字期间暂缓对账，待保存收口或组字结束后补核一次，避免漏掉外部改动或中断组字。
 				s.watchDirty = true
 				continue
 			}
@@ -327,6 +332,11 @@ func (c *Controller) applyExternalCheck(e ExternalCheckEvent) {
 	if s == nil || s.Saving || s.DocPath != e.DocPath || s.Buf == nil {
 		return
 	}
+	if s.Composing {
+		// 读盘在途期间用户进入组字态：绝不静默清空未上屏输入，标记待补核并在组字结束后重新对账。
+		s.watchDirty = true
+		return
+	}
 
 	if e.Deleted {
 		s.Conflict = ConflictDeleted
@@ -342,6 +352,9 @@ func (c *Controller) applyExternalCheck(e ExternalCheckEvent) {
 	// 自身原子保存触发的系统事件，其磁盘内容哈希与已落盘基准一致，直接抑制，绝不误报冲突。
 	if s.Stamp != nil && e.Stamp.SHA256 == s.Stamp.SHA256 {
 		s.Stamp.ModTime = e.Stamp.ModTime
+		if s.Dirty() && c.cfg.Editor.AutoSave && !s.Saving && s.Conflict == ConflictNone && s.autoSaveStopper == nil {
+			c.scheduleAutoSave(s, c.opts.AutoSaveDelay)
+		}
 		return
 	}
 
@@ -391,6 +404,7 @@ func (c *Controller) requestCloseTabList(paneID workspace.PaneID, tabIDs []works
 		c.toast("请先完成或取消当前待确认操作")
 		return
 	}
+	c.commitActiveInput()
 	p := c.ws.FindPane(paneID)
 	if p == nil || len(tabIDs) == 0 {
 		return
@@ -611,6 +625,8 @@ func (c *Controller) executePendingAction(discard bool) {
 		return
 	}
 	if !discard {
+		// 等待异步刷盘期间用户可能开启新的 IME 组字，最终执行前再次提交输入并复核脏态。
+		c.commitActiveInput()
 		if more := c.remainingDirtyForPending(act); len(more) > 0 {
 			if act.kind == PendingRenameMove || act.kind == PendingTrash {
 				for _, s := range more {

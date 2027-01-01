@@ -5,6 +5,7 @@ package app
 
 import (
 	"cella/internal/core/config"
+	"cella/internal/core/text"
 	"cella/internal/core/workspace"
 )
 
@@ -14,6 +15,7 @@ type CommandID string
 const (
 	CmdOpenVault        CommandID = "vault.open"
 	CmdToggleSidebar    CommandID = "view.toggle-sidebar"
+	CmdToggleSourceMode CommandID = "view.toggle-source-mode"
 	CmdOpenSettings     CommandID = "view.open-settings"
 	CmdNewNote          CommandID = "doc.new-note"
 	CmdNewFolder        CommandID = "doc.new-folder"
@@ -130,13 +132,47 @@ type ReorderTabCmd struct {
 
 func (ReorderTabCmd) isCommand() {}
 
-// EditDocTextCmd 由纯文本基础视图提交全文替换编辑（步骤 3 起 Markdown 编辑器将提交细粒度事务）。
+// EditDocTextCmd 由纯文本基础视图提交全文替换编辑（步骤 3 起 Markdown 编辑器使用 ApplyDocChangesCmd 提交细粒度事务）。
 type EditDocTextCmd struct {
 	DocPath string
 	NewText string
 }
 
 func (EditDocTextCmd) isCommand() {}
+
+// ApplyDocChangesCmd 向文档共享 Buffer 提交细粒度非重叠变更，并写入统一 core/text.History 撤销栈。
+type ApplyDocChangesCmd struct {
+	DocPath          string
+	Changes          []text.Change
+	BeforeSel        text.Selection
+	AfterSel         text.Selection
+	Merge            text.MergeKind
+	CoalescePrevUndo bool // GTK / Windows IMM32 先 UnmarkText 再 ReplaceText 时合并为单个撤销单元
+}
+
+func (ApplyDocChangesCmd) isCommand() {}
+
+// UndoDocCmd 在指定文档（空表示当前活动文档）上执行一步撤销。
+type UndoDocCmd struct {
+	DocPath string
+}
+
+func (UndoDocCmd) isCommand() {}
+
+// RedoDocCmd 在指定文档（空表示当前活动文档）上执行一步重做。
+type RedoDocCmd struct {
+	DocPath string
+}
+
+func (RedoDocCmd) isCommand() {}
+
+// SetDocComposingCmd 同步文档的 IME 组字状态；组字期间暂停自动保存，结束后按需恢复。
+type SetDocComposingCmd struct {
+	DocPath   string
+	Composing bool
+}
+
+func (SetDocComposingCmd) isCommand() {}
 
 // SaveDocCmd 手动触发指定文档（空表示当前活动文档）立即保存。
 type SaveDocCmd struct {

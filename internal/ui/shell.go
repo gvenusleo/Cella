@@ -93,6 +93,11 @@ func registerWindowShortcuts(proj *Projection) {
 			proj.Ctrl.Dispatch(app.ToggleSidebarCmd{})
 		}
 	})
+	ui.Shortcut(ui.Cmd, ui.KeySlash, func() {
+		if proj.VaultOpen.Peek() && !proj.HasModalOverlay() {
+			proj.ToggleSourceMode()
+		}
+	})
 	ui.Shortcut(ui.Cmd, ui.KeyComma, func() {
 		openSettingsWindow(proj, "")
 	})

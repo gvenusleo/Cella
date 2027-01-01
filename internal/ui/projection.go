@@ -56,6 +56,8 @@ type Projection struct {
 	tabItems         map[workspace.TabID]*TabItem
 	ActiveTabIdx     *ui.Signal[int]
 	ActiveDocPath    *ui.Signal[string]
+	ActiveSessionID  *ui.Signal[app.SessionID]
+	ActiveDocSyncSeq *ui.Signal[uint64]
 	ActiveDocReady   *ui.Signal[bool]
 	ActiveDocLocked  *ui.Signal[bool]
 	ActiveDocLoadErr *ui.Signal[string]
@@ -64,10 +66,13 @@ type Projection struct {
 	ActiveDocSaving  *ui.Signal[bool]
 	ActiveConflict   *ui.Signal[app.ConflictKind]
 	ActiveSaveErr    *ui.Signal[string]
+	SourceMode       *ui.Signal[bool]
+	sourceModes      map[app.SessionID]bool
 
 	EditorText     *ui.Signal[string]
 	syncedBuf      *text.Buffer // 按 Buffer 实例身份判断是否重载或切库，避免 Revision 归零时漏刷正文
 	syncedRev      uint64
+	syncedTxSeq    uint64
 	syncedVaultGen uint64
 
 	ThemeMode    *ui.Signal[config.ThemeMode]
@@ -130,6 +135,8 @@ func NewProjection(ctrl *app.Controller, views *ViewRegistry, actions Actions) *
 		tabItems:         make(map[workspace.TabID]*TabItem),
 		ActiveTabIdx:     ui.NewSignal(-1),
 		ActiveDocPath:    ui.NewSignal(""),
+		ActiveSessionID:  ui.NewSignal(app.SessionID(0)),
+		ActiveDocSyncSeq: ui.NewSignal(uint64(0)),
 		ActiveDocReady:   ui.NewSignal(false),
 		ActiveDocLocked:  ui.NewSignal(false),
 		ActiveDocLoadErr: ui.NewSignal(""),
@@ -138,6 +145,8 @@ func NewProjection(ctrl *app.Controller, views *ViewRegistry, actions Actions) *
 		ActiveDocSaving:  ui.NewSignal(false),
 		ActiveConflict:   ui.NewSignal(app.ConflictNone),
 		ActiveSaveErr:    ui.NewSignal(""),
+		SourceMode:       ui.NewSignal(false),
+		sourceModes:      make(map[app.SessionID]bool),
 
 		EditorText: ui.NewSignal(""),
 
@@ -183,6 +192,27 @@ func (p *Projection) HasModalOverlay() bool {
 	return p.PromptOpen.Peek() || p.RenameOpen.Peek() || p.NewFolderOpen.Peek() || p.PickerOpen.Peek()
 }
 
+// ToggleSourceMode 在当前活动 Markdown 文档的所见即所得与纯源码视图间切换（⌘/），共享同一 Buffer 与撤销栈。
+func (p *Projection) ToggleSourceMode() {
+	if !p.VaultOpen.Peek() || !p.ActiveDocReady.Peek() {
+		return
+	}
+	if p.ActiveDocKind.Peek() != ext.DocKind("markdown") {
+		return
+	}
+	sid := p.ActiveSessionID.Peek()
+	if sid == 0 {
+		return
+	}
+	next := !p.sourceModes[sid]
+	if next {
+		p.sourceModes[sid] = true
+	} else {
+		delete(p.sourceModes, sid)
+	}
+	p.SourceMode.Set(next)
+}
+
 // Sync 将 Controller 当前纯 Go 状态增量同步至各 Signal（仅在主线程调用）。
 func (p *Projection) Sync() {
 	c := p.Ctrl
@@ -203,6 +233,8 @@ func (p *Projection) Sync() {
 		p.TreeFilterQuery.Set("")
 		p.ExpandedDirs.Clear()
 		p.SelectedPath.Set("")
+		clear(p.sourceModes)
+		p.SourceMode.Set(false)
 	}
 
 	p.VaultOpen.Set(c.VaultOpen())
@@ -260,8 +292,15 @@ func (p *Projection) Sync() {
 		p.SelectedPath.Set(activePath)
 	}
 
+	for sid := range p.sourceModes {
+		if !c.HasSession(sid) {
+			delete(p.sourceModes, sid)
+		}
+	}
+
 	sess := c.Session(activePath)
 	if sess != nil && sess.Buf != nil {
+		p.ActiveSessionID.Set(sess.ID)
 		p.ActiveDocReady.Set(true)
 		p.ActiveDocLocked.Set(sess.FileOpLocked)
 		p.ActiveDocLoadErr.Set("")
@@ -270,15 +309,19 @@ func (p *Projection) Sync() {
 		p.ActiveDocSaving.Set(sess.Saving)
 		p.ActiveConflict.Set(sess.Conflict)
 		p.ActiveSaveErr.Set(sess.SaveErr)
+		p.SourceMode.Set(sess.Kind == ext.DocKind("markdown") && p.sourceModes[sess.ID])
 
 		rev := sess.Buf.Revision()
-		if p.syncedBuf != sess.Buf || p.syncedRev != rev || p.EditorText.Peek() != sess.Buf.String() {
+		if p.syncedBuf != sess.Buf || p.syncedRev != rev || p.syncedTxSeq != sess.LastTxSeq || p.EditorText.Peek() != sess.Buf.String() {
 			txt := sess.Buf.String()
 			p.syncedBuf = sess.Buf
 			p.syncedRev = rev
+			p.syncedTxSeq = sess.LastTxSeq
 			p.EditorText.Set(txt)
+			p.ActiveDocSyncSeq.Set(p.ActiveDocSyncSeq.Peek() + 1)
 		}
 	} else {
+		p.ActiveSessionID.Set(0)
 		p.ActiveDocReady.Set(false)
 		p.ActiveDocLocked.Set(false)
 		if activePath != "" {
@@ -291,10 +334,13 @@ func (p *Projection) Sync() {
 		p.ActiveDocSaving.Set(false)
 		p.ActiveConflict.Set(app.ConflictNone)
 		p.ActiveSaveErr.Set("")
+		p.SourceMode.Set(false)
 		if p.syncedBuf != nil || p.EditorText.Peek() != "" {
 			p.syncedBuf = nil
 			p.syncedRev = 0
+			p.syncedTxSeq = 0
 			p.EditorText.Set("")
+			p.ActiveDocSyncSeq.Set(p.ActiveDocSyncSeq.Peek() + 1)
 		}
 	}
 }

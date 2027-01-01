@@ -251,6 +251,49 @@ func (h *History) Push(tx Transaction) {
 	h.evictIfNeeded()
 }
 
+// PushCoalesceLast 将紧随前一条提交后的替换事务（如 GTK / Windows IMM32 先 UnmarkText 再 ReplaceText）
+// 合并为单个撤销单元；若无法与前一条构成精确连续替换，则回退为普通 Push。
+func (h *History) PushCoalesceLast(tx Transaction) {
+	if len(tx.Changes) == 0 {
+		return
+	}
+	if len(h.undo) > 0 && len(tx.Changes) == 1 {
+		prev := &h.undo[len(h.undo)-1]
+		if len(prev.Changes) == 1 && len(prev.Inverse) == 1 {
+			pCh := prev.Changes[0]
+			pInv := prev.Inverse[0]
+			nCh := tx.Changes[0]
+			if nCh.Start == pInv.Start && nCh.End == pInv.End {
+				h.redo = h.redo[:0]
+				oldBytes := txByteCost(*prev)
+				combined := Transaction{
+					Changes: []Change{{
+						Start:  pCh.Start,
+						End:    pCh.End,
+						Insert: nCh.Insert,
+					}},
+					Inverse: []Change{{
+						Start:  pCh.Start,
+						End:    pCh.Start + len(nCh.Insert),
+						Insert: pInv.Insert,
+					}},
+					BeforeSel: prev.BeforeSel,
+					AfterSel:  tx.AfterSel,
+					Revision:  tx.Revision,
+					MergeKind: MergeNone,
+					Timestamp: tx.Timestamp,
+				}
+				*prev = combined
+				h.undoBytes += txByteCost(combined) - oldBytes
+				h.mergeBroken = true
+				h.evictIfNeeded()
+				return
+			}
+		}
+	}
+	h.Push(tx)
+}
+
 // CanUndo 报告是否存在可撤销记录。
 func (h *History) CanUndo() bool { return len(h.undo) > 0 }
 

@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"cella/internal/app"
+	"cella/internal/ext/markdown"
+	mdview "cella/internal/ext/markdown/view"
 	"cella/internal/ui"
 	"cella/internal/ui/theme"
 	"github.com/egoist/mygo"
@@ -179,7 +181,14 @@ func main() {
 
 	host := &desktopHost{}
 	ctrl := app.NewController(host, app.Options{})
+	if err := ctrl.ExtRegistry().Register(markdown.NewExtension()); err != nil {
+		log.Fatalf("注册 Markdown 核心扩展失败：%v", err)
+	}
+	if err := ctrl.ExtRegistry().Enable(context.Background(), markdown.ExtensionID); err != nil {
+		log.Fatalf("激活 Markdown 核心扩展失败：%v", err)
+	}
 	views := ui.NewViewRegistry()
+	views.RegisterDocView(markdown.DocKind, markdown.ExtensionID, mdview.NewRenderer())
 
 	pickVault := func() {
 		go func() {
@@ -370,6 +379,15 @@ func main() {
 						Click: func(_ *mygo.MenuItem, win *mygo.Window) {
 							runMainMenuAction(win, func() {
 								ctrl.Dispatch(app.ToggleSidebarCmd{})
+							})
+						},
+					},
+					{
+						Label:       "切换源码模式",
+						Accelerator: "CmdOrCtrl+/",
+						Click: func(_ *mygo.MenuItem, win *mygo.Window) {
+							runMainMenuAction(win, func() {
+								proj.ToggleSourceMode()
 							})
 						},
 					},
