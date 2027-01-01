@@ -775,6 +775,7 @@ func renderSettingsSearchResults(proj *Projection) {
 }
 
 func renderSettingEntryRow(proj *Projection, entry settingEntry) {
+	c := ui.Current()
 	ui.Row().Style(
 		s.Width(s.Fill),
 		s.Padding(11, 14),
@@ -783,12 +784,13 @@ func renderSettingEntryRow(proj *Projection, entry settingEntry) {
 		s.Justify(s.SpaceBetween),
 	).Children(func() {
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-			ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
+			// 标题行锁定 16 DIP 高度：恢复默认按钮保持 22×22 舒适热区并沿文字视觉中心自然向留白溢出，
+			// 显隐时不撑高行高、不引起标题与说明间距跳动（参考 Winc title.rs）。
+			ui.Row().Style(s.Height(16), s.Align(s.Center), s.Gap(2)).Children(func() {
 				ui.Text(entry.title).Style(
 					s.FontSize(theme.FontUIRegular),
 					s.TextColor(s.Palette.Text),
 				)
-				// 偏离默认值的设置项旁内联呈现「恢复默认」折返图标按钮（对齐 Winc title.rs）。
 				if entry.isModified != nil && entry.reset != nil {
 					ui.Show(func() bool { return entry.isModified(proj) }, func() {
 						resetHovered := ui.NewSignal(false)
@@ -798,21 +800,24 @@ func renderSettingEntryRow(proj *Projection, entry settingEntry) {
 							OnHover(resetHovered.Set).
 							OnClick(func() { entry.reset(proj) }).
 							Style(
-								s.Width(20),
-								s.Height(20),
-								s.Radius(4),
+								s.Width(22),
+								s.Height(22),
+								s.Radius(theme.RadiusRow),
 								s.Align(s.Center),
 								s.Justify(s.Center),
 								s.NoShrink(true),
-								s.TextColor(s.Palette.TextMuted),
-								s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Accent)),
+								s.Hover(s.Background(s.Palette.SurfaceHover)),
 							).
 							Children(func() {
 								theme.IconRotateCcw.View(theme.IconOptions{
-									Size:       12,
-									Color:      s.Palette.TextMuted,
-									HoverColor: s.Palette.Accent,
-									Hovered:    resetHovered,
+									Size:    12,
+									Hovered: resetHovered,
+									ColorFn: func() s.Color {
+										if resetHovered.Get() {
+											return s.Palette.Accent
+										}
+										return paletteOf(c).TextDim
+									},
 								})
 							})
 					})

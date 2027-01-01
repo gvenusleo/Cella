@@ -219,9 +219,17 @@ func TestStandaloneSettingsWindowSearchResetAndThemes(t *testing.T) {
 	tt.SetTitleBar(myui.TitleBar{Left: 78, Height: theme.SettingsHeaderH})
 	tt.Frame()
 
-	// 切换至外观页并验证三套主题实时切换与内联「恢复默认」按钮。
+	// 切换至外观页并验证三套主题实时切换、内联「恢复默认」按钮不撑高行高。
 	if err := tt.Click("外观"); err != nil {
 		t.Fatalf("click 外观 failed: %v", err)
+	}
+	titleBefore, ok := tt.Find("配色模式")
+	if !ok {
+		t.Fatal("配色模式 title not found")
+	}
+	descBefore, ok := tt.Find("默认跟随系统切换晴昼与夜岩，也可固定为宣纸")
+	if !ok {
+		t.Fatal("配色模式 desc not found")
 	}
 	for _, tc := range []struct {
 		label string
@@ -237,6 +245,18 @@ func TestStandaloneSettingsWindowSearchResetAndThemes(t *testing.T) {
 		if ctrl.Config().Appearance.Theme != tc.want {
 			t.Fatalf("theme = %q, want %q", ctrl.Config().Appearance.Theme, tc.want)
 		}
+	}
+	titleAfter, ok := tt.Find("配色模式")
+	if !ok {
+		t.Fatal("配色模式 title not found after modification")
+	}
+	descAfter, ok := tt.Find("默认跟随系统切换晴昼与夜岩，也可固定为宣纸")
+	if !ok {
+		t.Fatal("配色模式 desc not found after modification")
+	}
+	if titleAfter.Y != titleBefore.Y || descAfter.Y != descBefore.Y {
+		t.Fatalf("reset button shifted row layout: title Y %.2f->%.2f, desc Y %.2f->%.2f",
+			titleBefore.Y, titleAfter.Y, descBefore.Y, descAfter.Y)
 	}
 	if err := tt.Click("恢复配色模式默认值"); err != nil {
 		t.Fatalf("click reset theme failed: %v", err)
