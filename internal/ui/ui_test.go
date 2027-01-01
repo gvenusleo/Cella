@@ -269,6 +269,31 @@ func TestStandaloneSettingsWindowSearchResetAndThemes(t *testing.T) {
 		t.Fatalf("shortcuts search missing result, texts=%q", tt.Texts())
 	}
 
+	// 关于页「致谢」按 MyGo、Winc、Kubai Icons 顺序展示并直链至对应 GitHub 主页。
+	if err := tt.Click("关于"); err != nil {
+		t.Fatalf("click 关于 failed: %v", err)
+	}
+	if !tt.HasText("致谢") {
+		t.Fatalf("about page missing 致谢 section, texts=%q", tt.Texts())
+	}
+	for _, label := range []string{
+		"访问 MyGo GitHub 主页",
+		"访问 Winc GitHub 主页",
+		"访问 Kubai Icons GitHub 主页",
+	} {
+		if err := tt.Click(label); err != nil {
+			t.Fatalf("click %q failed: %v", label, err)
+		}
+	}
+	wantURLs := []string{
+		"https://github.com/egoist/mygo",
+		"https://github.com/DEEIX-AI/Winc",
+		"https://github.com/kubai087/kubai-icons",
+	}
+	if got := tt.OpenedURLs(); !slices.Equal(got, wantURLs) {
+		t.Fatalf("opened ack URLs = %v, want %v", got, wantURLs)
+	}
+
 	// 最小设置窗口 640 × 420 下分别核验 macOS 左侧与 Windows/Linux 右侧系统按钮避让，⌘W 关闭独立设置窗口。
 	tt.Resize(float32(theme.SettingsMinW), float32(theme.SettingsMinH))
 	tt.SetTitleBar(myui.TitleBar{Right: 138, Height: theme.SettingsHeaderH})
@@ -476,4 +501,96 @@ func tabDocPaths(items []*ui.TabItem) []string {
 		out[i] = it.DocPath.Peek()
 	}
 	return out
+}
+
+func TestKubaiIconsStaticAndHoverMotion(t *testing.T) {
+	icons := []*theme.Icon{
+		theme.IconSidebar, theme.IconPlus, theme.IconFilePlus, theme.IconFolderPlus,
+		theme.IconCollapseAll, theme.IconSearch, theme.IconFolder, theme.IconFolderOpen,
+		theme.IconFileText, theme.IconMarkdown, theme.IconSettings, theme.IconClose,
+		theme.IconChevronRight, theme.IconChevronDown, theme.IconAlertTriangle, theme.IconSave,
+		theme.IconVault, theme.IconPalette, theme.IconSliders, theme.IconBlocks,
+		theme.IconKeyboard, theme.IconInfo, theme.IconRotateCcw, theme.IconEdit,
+		theme.IconArrowUpRight,
+	}
+	for _, ic := range icons {
+		svg := ic.StaticSVG()
+		if svg == nil {
+			t.Fatalf("icon %q produced nil StaticSVG", ic.Name())
+		}
+		if svg != ic.StaticSVG() {
+			t.Fatalf("icon %q StaticSVG cache mismatch", ic.Name())
+		}
+		if u := svg.Unsupported(); len(u) > 0 {
+			t.Fatalf("icon %q has unsupported SVG features: %v", ic.Name(), u)
+		}
+	}
+
+	// 零值 Icon 应安全降级不 panic。
+	var zero theme.Icon
+	if zero.StaticSVG() != nil {
+		t.Fatal("zero-value theme.Icon should return nil StaticSVG")
+	}
+
+	// 覆盖 rotate / keys+<mask> / orbit+draw / keys+bend / variable 全部代表性动效路径，
+	// 并验证 variable 图标悬停后仅播单周期即恢复空闲，以及运行期开启 ReduceMotion 立即停止。
+	hovered := myui.NewSignal(false)
+	tt := myui.NewTester(func() {
+		myui.Row().Children(func() {
+			for _, ic := range []*theme.Icon{
+				theme.IconSettings,
+				theme.IconSliders,
+				theme.IconEdit,
+				theme.IconVault,
+				theme.IconPalette,
+				theme.IconKeyboard,
+				&zero,
+			} {
+				ic.View(theme.IconOptions{
+					Size:    16,
+					Hovered: hovered,
+				})
+			}
+		})
+	}, 200, 48)
+	tt.Frame()
+
+	hovered.Set(true)
+	tt.Frame()
+	beforeActive := tt.Stats().Frames
+	tt.Advance(200 * time.Millisecond)
+	if tt.Stats().Frames-beforeActive <= 1 {
+		t.Fatalf("expected hover animation frames to run, delta=%d", tt.Stats().Frames-beforeActive)
+	}
+
+	// 推进超过最长单周期（~1.2s）后，即使仍保持悬停（含 IconPalette/IconKeyboard），窗口必须完全空闲（零新帧）。
+	tt.Advance(2 * time.Second)
+	beforeIdle := tt.Stats().Frames
+	tt.Advance(500 * time.Millisecond)
+	if delta := tt.Stats().Frames - beforeIdle; delta != 0 {
+		t.Fatalf("expected single-cycle hover animation to settle idle while still hovered, frames delta=%d", delta)
+	}
+
+	// 离开后重新悬停，并在动效中途开启 ReduceMotion，应立即停止续帧。
+	hovered.Set(false)
+	tt.Frame()
+	hovered.Set(true)
+	tt.Frame()
+	tt.SetReduceMotion(true)
+	tt.Frame()
+	beforeReduced := tt.Stats().Frames
+	tt.Advance(500 * time.Millisecond)
+	if delta := tt.Stats().Frames - beforeReduced; delta != 0 {
+		t.Fatalf("expected ReduceMotion to halt hover animation immediately, frames delta=%d", delta)
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("kubai icon untracked reads: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("kubai icon static effects: %v", se)
+	}
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Errorf("kubai icon owned writes: %v", ow)
+	}
 }

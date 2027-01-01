@@ -83,7 +83,7 @@ func renderSidebarContextRow(proj *Projection) {
 					s.SingleLine(true),
 					s.MinWidth(0),
 				)
-				ui.Icon(theme.IconChevronDown).Style(
+				ui.Icon(theme.IconChevronDown.StaticSVG()).Style(
 					s.Width(12),
 					s.Height(12),
 					s.TextColor(s.Palette.TextMuted),
@@ -165,7 +165,7 @@ func renderSidebarContextRow(proj *Projection) {
 					s.Hover(s.Background(s.Palette.SurfaceHover)),
 				).
 				Children(func() {
-					ui.Icon(theme.IconFolderOpen).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.TextMuted))
+					ui.Icon(theme.IconFolderOpen.StaticSVG()).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.TextMuted))
 					ui.Text("打开其他知识库…").Style(s.FontSize(theme.FontUIRegular))
 				})
 		})
@@ -211,7 +211,7 @@ func renderSidebarFilterBar(proj *Projection) {
 					return s.Background(paletteOf(c).SelectedInactive)
 				}),
 			).Children(func() {
-				ui.Icon(theme.IconSearch).Style(
+				ui.Icon(theme.IconSearch.StaticSVG()).Style(
 					s.Width(12),
 					s.Height(12),
 					s.NoShrink(true),
@@ -257,17 +257,19 @@ func renderSidebarFilterBar(proj *Projection) {
 						s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
 					).
 					Children(func() {
-						ui.Icon(theme.IconClose).Style(s.Width(10), s.Height(10))
+						ui.Icon(theme.IconClose.StaticSVG()).Style(s.Width(10), s.Height(10))
 					})
 			})
 		})
 	})
 }
 
-func sidebarToolBtn(label, tip string, icon *ui.SVG, onClick func()) {
+func sidebarToolBtn(label, tip string, icon *theme.Icon, onClick func()) {
+	hovered := ui.NewSignal(false)
 	ui.ButtonBase().
 		Label(label).
 		Tooltip(tip).
+		OnHover(hovered.Set).
 		OnClick(onClick).
 		Style(
 			s.Width(22),
@@ -280,7 +282,12 @@ func sidebarToolBtn(label, tip string, icon *ui.SVG, onClick func()) {
 			s.Pressed(s.Background(s.Palette.SurfacePressed)),
 		).
 		Children(func() {
-			ui.Icon(icon).Style(s.Width(14), s.Height(14))
+			icon.View(theme.IconOptions{
+				Size:       14,
+				Color:      s.Palette.TextMuted,
+				HoverColor: s.Palette.Text,
+				Hovered:    hovered,
+			})
 		})
 }
 
@@ -448,16 +455,16 @@ func renderFileTree(proj *Projection) {
 									}),
 								).Children(func() {
 									ui.Show(r.Expanded, func() {
-										ui.Icon(theme.IconChevronDown).Style(s.Width(10), s.Height(10))
+										ui.Icon(theme.IconChevronDown.StaticSVG()).Style(s.Width(10), s.Height(10))
 									}, func() {
-										ui.Icon(theme.IconChevronRight).Style(s.Width(10), s.Height(10))
+										ui.Icon(theme.IconChevronRight.StaticSVG()).Style(s.Width(10), s.Height(10))
 									})
 								})
 								ui.Box().Style(s.Width(14), s.Height(14), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
 									ui.Show(r.Expanded, func() {
-										ui.Icon(theme.IconFolderOpen).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.TextMuted))
+										ui.Icon(theme.IconFolderOpen.StaticSVG()).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.TextMuted))
 									}, func() {
-										ui.Icon(theme.IconFolder).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.TextMuted))
+										ui.Icon(theme.IconFolder.StaticSVG()).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.TextMuted))
 									})
 								})
 								ui.Text(n.Name).
@@ -566,7 +573,7 @@ func renderFileKindIcon(fileName string, size float32) {
 	if isMd {
 		icon = theme.IconMarkdown
 	}
-	ui.Icon(icon).Style(
+	ui.Icon(icon.StaticSVG()).Style(
 		s.Width(size),
 		s.Height(size),
 		s.NoShrink(true),
@@ -596,9 +603,11 @@ func renderSidebarFooter(proj *Projection) {
 				s.Dynamic(func() s.Attr { return s.Background(paletteOf(c).Separator) }),
 			)
 		})
+		settingsHovered := ui.NewSignal(false)
 		ui.ButtonBase().
 			Label("设置").
 			Tooltip("设置  "+settingsKey).
+			OnHover(settingsHovered.Set).
 			OnClick(func() {
 				openSettingsWindow(proj, "")
 			}).
@@ -615,7 +624,12 @@ func renderSidebarFooter(proj *Projection) {
 			).
 			Children(func() {
 				ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-					ui.Icon(theme.IconSettings).Style(s.Width(14), s.Height(14))
+					theme.IconSettings.View(theme.IconOptions{
+						Size:       14,
+						Color:      s.Palette.TextMuted,
+						HoverColor: s.Palette.Text,
+						Hovered:    settingsHovered,
+					})
 					ui.Text("设置").Style(s.FontSize(theme.FontUIRegular), s.NoWrap(true))
 				})
 				ui.Text(settingsKey).Style(s.FontSize(theme.FontUISmall), s.TextColor(s.Palette.TextMuted), s.NoWrap(true))

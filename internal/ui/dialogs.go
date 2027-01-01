@@ -85,7 +85,7 @@ func renderQuickOpenPicker(proj *Projection, winSize ui.Reader[ui.Size]) {
 					return s.BorderColor(paletteOf(c).Separator)
 				}),
 			).Children(func() {
-				ui.Icon(theme.IconSearch).Style(
+				ui.Icon(theme.IconSearch.StaticSVG()).Style(
 					s.Width(14),
 					s.Height(14),
 					s.NoShrink(true),

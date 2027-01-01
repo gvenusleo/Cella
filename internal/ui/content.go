@@ -248,7 +248,7 @@ func renderContentTopBar(proj *Projection, titleBar ui.Reader[ui.TitleBar], effe
 									s.Hover(s.Background(s.Palette.SurfacePressed), s.TextColor(s.Palette.Text)),
 								).
 								Children(func() {
-									ui.Icon(theme.IconClose).Style(s.Width(10), s.Height(10))
+									ui.Icon(theme.IconClose.StaticSVG()).Style(s.Width(10), s.Height(10))
 								})
 						})
 					})
@@ -282,9 +282,11 @@ func renderContentTopBar(proj *Projection, titleBar ui.Reader[ui.TitleBar], effe
 		})
 
 		// 新建标签轻按钮（28×28，与侧栏开关按钮同尺寸，垂直居中于 40 DIP 顶栏）。
+		newTabHovered := ui.NewSignal(false)
 		ui.ButtonBase().
 			Label("新建标签").
 			Tooltip("新建笔记  "+ui.ShortcutText(ui.Cmd, ui.KeyN)).
+			OnHover(newTabHovered.Set).
 			OnClick(func() {
 				next := proj.Ctrl.NextAvailableNotePath("")
 				proj.Ctrl.Dispatch(app.CreateDocCmd{DocPath: next})
@@ -301,7 +303,12 @@ func renderContentTopBar(proj *Projection, titleBar ui.Reader[ui.TitleBar], effe
 				s.Pressed(s.Background(s.Palette.SurfacePressed)),
 			).
 			Children(func() {
-				ui.Icon(theme.IconPlus).Style(s.Width(14), s.Height(14))
+				theme.IconPlus.View(theme.IconOptions{
+					Size:       14,
+					Color:      s.Palette.TextMuted,
+					HoverColor: s.Palette.Text,
+					Hovered:    newTabHovered,
+				})
 			})
 
 		// 标签右侧空白区域原生可拖动窗口（docs/ui.md §2.1）。
@@ -315,9 +322,11 @@ func renderContentTopBar(proj *Projection, titleBar ui.Reader[ui.TitleBar], effe
 		ui.Show(func() bool {
 			return proj.ActiveDocPath.Get() != "" && proj.ActiveDocDirty.Get()
 		}, func() {
+			saveHovered := ui.NewSignal(false)
 			ui.ButtonBase().
 				Label("保存").
 				Tooltip("保存  "+ui.ShortcutText(ui.Cmd, ui.KeyS)).
+				OnHover(saveHovered.Set).
 				OnClick(func() {
 					proj.Ctrl.Dispatch(app.SaveDocCmd{})
 				}).
@@ -333,7 +342,12 @@ func renderContentTopBar(proj *Projection, titleBar ui.Reader[ui.TitleBar], effe
 					s.Pressed(s.Background(s.Palette.SurfacePressed)),
 				).
 				Children(func() {
-					ui.Icon(theme.IconSave).Style(s.Width(13), s.Height(13))
+					theme.IconSave.View(theme.IconOptions{
+						Size:       13,
+						Color:      s.Palette.TextMuted,
+						HoverColor: s.Palette.Text,
+						Hovered:    saveHovered,
+					})
 					ui.Text(func() string {
 						if proj.ActiveDocSaving.Get() {
 							return "保存中"
@@ -455,7 +469,7 @@ func renderInlineBanner(isErr bool, msg func() string, actions func()) {
 		if isErr {
 			iconColor = s.Palette.Danger
 		}
-		ui.Icon(theme.IconAlertTriangle).Style(s.Width(14), s.Height(14), s.TextColor(iconColor), s.NoShrink(true))
+		ui.Icon(theme.IconAlertTriangle.StaticSVG()).Style(s.Width(14), s.Height(14), s.TextColor(iconColor), s.NoShrink(true))
 		ui.Text(msg).Style(
 			s.FontSize(theme.FontUISmall),
 			s.TextColor(s.Palette.Text),
@@ -524,7 +538,7 @@ func renderUnavailableDocumentState(proj *Projection) {
 		s.Padding(24),
 	).Children(func() {
 		ui.Show(func() bool { return proj.ActiveDocLoadErr.Get() != "" }, func() {
-			ui.Icon(theme.IconAlertTriangle).Style(
+			ui.Icon(theme.IconAlertTriangle.StaticSVG()).Style(
 				s.Width(20),
 				s.Height(20),
 				s.TextColor(s.Palette.Warning),
@@ -582,8 +596,10 @@ func renderEmptyDocumentState(proj *Projection) {
 			s.FontSize(theme.FontUIRegular),
 			s.TextColor(s.Palette.TextMuted),
 		)
+		newNoteHovered := ui.NewSignal(false)
 		ui.ButtonBase().
 			Label("新建空白笔记").
+			OnHover(newNoteHovered.Set).
 			OnClick(func() {
 				next := proj.Ctrl.NextAvailableNotePath("")
 				proj.Ctrl.Dispatch(app.CreateDocCmd{DocPath: next})
@@ -603,7 +619,12 @@ func renderEmptyDocumentState(proj *Projection) {
 				}),
 			).
 			Children(func() {
-				ui.Icon(theme.IconFilePlus).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.TextMuted))
+				theme.IconFilePlus.View(theme.IconOptions{
+					Size:       14,
+					Color:      s.Palette.TextMuted,
+					HoverColor: s.Palette.Text,
+					Hovered:    newNoteHovered,
+				})
 				ui.Text("新建笔记").Style(s.FontSize(theme.FontUIRegular))
 				ui.Text(ui.ShortcutText(ui.Cmd, ui.KeyN)).Style(s.FontSize(theme.FontUISmall), s.TextColor(s.Palette.TextMuted))
 			})

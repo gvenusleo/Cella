@@ -14,7 +14,7 @@ import (
 type settingsNavItem struct {
 	id    string
 	label string
-	icon  *ui.SVG
+	icon  *theme.Icon
 }
 
 var settingsNavItems = []settingsNavItem{
@@ -505,7 +505,7 @@ func renderSettingsTopBar(proj *Projection, titleBar ui.Reader[ui.TitleBar]) {
 				s.TextColor(s.Palette.TextMuted),
 				s.NoWrap(true),
 			)
-			ui.Icon(theme.IconChevronRight).Style(
+			ui.Icon(theme.IconChevronRight.StaticSVG()).Style(
 				s.Width(11),
 				s.Height(11),
 				s.NoShrink(true),
@@ -553,7 +553,7 @@ func renderSettingsSearchBox(
 			return s.Background(paletteOf(c).SelectedInactive)
 		}),
 	).Children(func() {
-		ui.Icon(theme.IconSearch).Style(
+		ui.Icon(theme.IconSearch.StaticSVG()).Style(
 			s.Width(13),
 			s.Height(13),
 			s.NoShrink(true),
@@ -591,7 +591,7 @@ func renderSettingsSearchBox(
 					s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
 				).
 				Children(func() {
-					ui.Icon(theme.IconClose).Style(s.Width(10), s.Height(10))
+					ui.Icon(theme.IconClose.StaticSVG()).Style(s.Width(10), s.Height(10))
 				})
 		})
 	})
@@ -599,8 +599,10 @@ func renderSettingsSearchBox(
 
 func renderSettingsNavItem(proj *Projection, item settingsNavItem) {
 	c := ui.Current()
+	hovered := ui.NewSignal(false)
 	ui.ButtonBase().
 		Label(item.label).
+		OnHover(hovered.Set).
 		OnClick(func() {
 			proj.SettingsQuery.Set("")
 			proj.Ctrl.Dispatch(app.SetSettingsOpenCmd{Open: true, Tab: item.id})
@@ -628,19 +630,21 @@ func renderSettingsNavItem(proj *Projection, item settingsNavItem) {
 			}),
 		).
 		Children(func() {
-			ui.Icon(item.icon).Style(
-				s.Width(14),
-				s.Height(14),
-				s.NoShrink(true),
-				s.Dynamic(func() s.Attr {
+			item.icon.View(theme.IconOptions{
+				Size:    14,
+				Hovered: hovered,
+				ColorFn: func() s.Color {
 					p := paletteOf(c)
 					searching := strings.TrimSpace(proj.SettingsQuery.Get()) != ""
 					if !searching && proj.SettingsTab.Get() == item.id {
-						return s.TextColor(p.Text)
+						return p.Text
 					}
-					return s.TextColor(p.TextMuted)
-				}),
-			)
+					if hovered.Get() {
+						return p.Text
+					}
+					return p.TextMuted
+				},
+			})
 			ui.Text(item.label).Style(s.FontSize(theme.FontUIRegular), s.NoWrap(true))
 		})
 }
@@ -787,9 +791,11 @@ func renderSettingEntryRow(proj *Projection, entry settingEntry) {
 				// 偏离默认值的设置项旁内联呈现「恢复默认」折返图标按钮（对齐 Winc title.rs）。
 				if entry.isModified != nil && entry.reset != nil {
 					ui.Show(func() bool { return entry.isModified(proj) }, func() {
+						resetHovered := ui.NewSignal(false)
 						ui.ButtonBase().
 							Label("恢复"+entry.title+"默认值").
 							Tooltip("恢复默认").
+							OnHover(resetHovered.Set).
 							OnClick(func() { entry.reset(proj) }).
 							Style(
 								s.Width(20),
@@ -802,7 +808,12 @@ func renderSettingEntryRow(proj *Projection, entry settingEntry) {
 								s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Accent)),
 							).
 							Children(func() {
-								ui.Icon(theme.IconRotateCcw).Style(s.Width(12), s.Height(12))
+								theme.IconRotateCcw.View(theme.IconOptions{
+									Size:       12,
+									Color:      s.Palette.TextMuted,
+									HoverColor: s.Palette.Accent,
+									Hovered:    resetHovered,
+								})
 							})
 					})
 				}
@@ -975,19 +986,27 @@ func renderAboutPage() {
 		s.Padding(14, 0, 10, 0),
 		s.Gap(8),
 	).Children(func() {
-		ui.Box().Style(
-			s.Width(52),
-			s.Height(52),
-			s.Radius(14),
-			s.Align(s.Center),
-			s.Justify(s.Center),
-			s.Dynamic(func() s.Attr {
-				p := paletteOf(c)
-				return s.Of(s.Background(p.TabFill), s.BorderWidth(1), s.BorderColor(p.Separator))
-			}),
-		).Children(func() {
-			ui.Icon(theme.IconVault).Style(s.Width(26), s.Height(26), s.TextColor(s.Palette.Accent))
-		})
+		badgeHovered := ui.NewSignal(false)
+		ui.Box().
+			OnHover(badgeHovered.Set).
+			Style(
+				s.Width(52),
+				s.Height(52),
+				s.Radius(14),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.Dynamic(func() s.Attr {
+					p := paletteOf(c)
+					return s.Of(s.Background(p.TabFill), s.BorderWidth(1), s.BorderColor(p.Separator))
+				}),
+			).
+			Children(func() {
+				theme.IconVault.View(theme.IconOptions{
+					Size:    26,
+					Color:   s.Palette.Accent,
+					Hovered: badgeHovered,
+				})
+			})
 		ui.Text("Cella").Style(s.FontSize(18), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 		ui.ButtonBase().
 			Label("复制版本信息").
@@ -1017,6 +1036,75 @@ func renderAboutPage() {
 			title: "纯原生跨平台渲染",
 			desc:  "基于 Go 1.27 与 MyGo 1.0 原生窗口与细粒度信号构建，零 Electron 与 WebView 开销",
 		})
+	})
+
+	type ackItem struct {
+		title string
+		desc  string
+		repo  string
+		url   string
+	}
+	acks := []ackItem{
+		{
+			title: "MyGo",
+			desc:  "跨平台纯原生 Go GUI 与文本渲染底层框架",
+			repo:  "egoist/mygo",
+			url:   "https://github.com/egoist/mygo",
+		},
+		{
+			title: "Winc",
+			desc:  "界面层次、双岛布局与编辑器交互参考",
+			repo:  "DEEIX-AI/Winc",
+			url:   "https://github.com/DEEIX-AI/Winc",
+		},
+		{
+			title: "Kubai Icons",
+			desc:  "线性图标集与微动效原语（MIT 许可）",
+			repo:  "kubai087/kubai-icons",
+			url:   "https://github.com/kubai087/kubai-icons",
+		},
+	}
+
+	settingsSection("致谢", func() {
+		for i, item := range acks {
+			if i > 0 {
+				settingsDivider()
+			}
+			renderSettingEntryRow(nil, settingEntry{
+				title: item.title,
+				desc:  item.desc,
+				control: func(_ *Projection) {
+					linkHovered := ui.NewSignal(false)
+					ui.ButtonBase().
+						Label("访问 "+item.title+" GitHub 主页").
+						Tooltip(item.url).
+						OnHover(linkHovered.Set).
+						OnClick(func() {
+							c.OpenURL(item.url)
+						}).
+						Style(
+							s.Height(26),
+							s.Padding(0, 8),
+							s.Gap(4),
+							s.Radius(theme.RadiusRow),
+							s.Align(s.Center),
+							s.TextColor(s.Palette.TextMuted),
+							s.NoWrap(true),
+							s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
+							s.Pressed(s.Background(s.Palette.SurfacePressed)),
+						).
+						Children(func() {
+							ui.Text(item.repo).Style(s.FontSize(theme.FontUISmall), s.NoWrap(true))
+							theme.IconArrowUpRight.View(theme.IconOptions{
+								Size:       12,
+								Color:      s.Palette.TextMuted,
+								HoverColor: s.Palette.Text,
+								Hovered:    linkHovered,
+							})
+						})
+				},
+			})
+		}
 	})
 }
 

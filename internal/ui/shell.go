@@ -196,9 +196,11 @@ func renderWorkspaceShell(
 		s.Position(s.Relative),
 	).Children(func() {
 		// 固定侧栏收放按钮：无论侧栏展开或收起，位置始终纹丝不动，垂直居中于 40 DIP 顶栏带。
+		sidebarBtnHovered := ui.NewSignal(false)
 		ui.ButtonBase().
 			Label("切换侧栏").
 			Tooltip("切换侧栏  "+ui.ShortcutText(ui.Cmd, ui.KeyBackslash)).
+			OnHover(sidebarBtnHovered.Set).
 			OnClick(func() {
 				proj.Ctrl.Dispatch(app.ToggleSidebarCmd{})
 			}).
@@ -221,7 +223,12 @@ func renderWorkspaceShell(
 				}),
 			).
 			Children(func() {
-				ui.Icon(theme.IconSidebar).Style(s.Width(16), s.Height(16))
+				theme.IconSidebar.View(theme.IconOptions{
+					Size:       16,
+					Color:      s.Palette.TextMuted,
+					HoverColor: s.Palette.Text,
+					Hovered:    sidebarBtnHovered,
+				})
 			})
 
 		// 悬浮双岛主体：四周 6 DIP 窗框底色，两岛顶底严丝合缝，中间 6 DIP 间隙为可拖动调整宽度的分隔热区。
@@ -357,7 +364,7 @@ func renderOnboarding(proj *Projection, titleBar ui.Reader[ui.TitleBar]) {
 			}),
 		).Children(func() {
 			ui.Row().Style(s.Gap(10), s.Align(s.Center)).Children(func() {
-				ui.Icon(theme.IconVault).Style(s.Width(22), s.Height(22), s.TextColor(s.Palette.Accent))
+				ui.Icon(theme.IconVault.StaticSVG()).Style(s.Width(22), s.Height(22), s.TextColor(s.Palette.Accent))
 				ui.Column().Style(s.Gap(2)).Children(func() {
 					ui.Text("Cella").Style(s.FontSize(18), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 					ui.Text("本地优先个人知识库").Style(s.FontSize(theme.FontUISmall), s.TextColor(s.Palette.TextMuted))
