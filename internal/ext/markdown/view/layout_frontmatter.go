@@ -96,8 +96,9 @@ func layoutFrontmatterBlock(env *layoutEnv, blk markdown.Block, x, width float32
 // 顶部弱色折叠标题行 + 左列弱色键名 + 右列标量/双链/轻胶囊多值标签 + 底部 1px 细分隔线。
 func layoutFrontmatterProps(env *layoutEnv, blk markdown.Block, x, width float32) *laidBlock {
 	var (
-		shapes []laidShape
-		frags  []laidFragment
+		shapes  []laidShape
+		frags   []laidFragment
+		fmLinks []fmLinkHitArea
 	)
 
 	hdrText := "属性"
@@ -220,12 +221,13 @@ func layoutFrontmatterProps(env *layoutEnv, blk markdown.Block, x, width float32
 				cx, cy := valX, curY+1
 				rowChipH := chipH
 				for _, item := range prop.Items {
-					display, isLink := formatFrontmatterValue(item)
+					display, target, anchor, isLink := formatFrontmatterValue(item)
 					col := env.pal.Text
+					spanStyle := s.TextColor(col)
 					if isLink {
-						col = env.pal.Accent
+						col, spanStyle = frontmatterLinkStyle(env, target, anchor)
 					}
-					sp := []ui.Span{{Text: display, Style: s.TextColor(col)}}
+					sp := []ui.Span{{Text: display, Style: spanStyle}}
 					nat := env.shaper(sp, chipSt, 0)
 					chipW := min(valW, float32(math.Ceil(float64(nat.Width)))+chipPadX*2+1)
 					if cx > valX && cx+chipW > valX+valW+0.5 {
@@ -239,12 +241,21 @@ func layoutFrontmatterProps(env *layoutEnv, blk markdown.Block, x, width float32
 					}
 					actualH := max(chipH, l.Height+4)
 					rowChipH = max(rowChipH, actualH)
+					chipRect := ui.Rect{X: cx, Y: cy, W: chipW, H: actualH}
 					shapes = append(shapes, laidShape{
 						kind:   shapeFill,
-						rect:   ui.Rect{X: cx, Y: cy, W: chipW, H: actualH},
+						rect:   chipRect,
 						radius: 5,
 						color:  env.pal.CodeInlineBg,
 					})
+					if isLink {
+						fmLinks = append(fmLinks, fmLinkHitArea{
+							rect:   chipRect,
+							target: target,
+							anchor: anchor,
+							wiki:   true,
+						})
+					}
 					var sm markdown.SourceMap
 					sm.Push(0, 0, 0)
 					frags = append(frags, laidFragment{
@@ -283,12 +294,23 @@ func layoutFrontmatterProps(env *layoutEnv, blk markdown.Block, x, width float32
 			valH = appendPropScalarFrag(&frags, env, "—", valSt, env.pal.TextDim, valX, curY+2, valW, lineStart, lineEnd)
 
 		default:
-			display, isLink := formatFrontmatterValue(prop.Value)
+			display, target, anchor, isLink := formatFrontmatterValue(prop.Value)
 			col := env.pal.Text
+			spanStyle := s.TextColor(col)
 			if isLink {
-				col = env.pal.Accent
+				col, spanStyle = frontmatterLinkStyle(env, target, anchor)
 			}
-			valH = appendPropScalarFrag(&frags, env, display, valSt, col, valX, curY+2, valW, lineStart, lineEnd)
+			valH = appendPropScalarFragStyled(&frags, env, display, valSt, spanStyle, col, valX, curY+2, valW, lineStart, lineEnd)
+			if isLink && len(frags) > 0 {
+				lf := frags[len(frags)-1]
+				linkW := min(lf.w, lf.layout.Width+4)
+				fmLinks = append(fmLinks, fmLinkHitArea{
+					rect:   ui.Rect{X: lf.x, Y: lf.y, W: linkW, H: lf.h},
+					target: target,
+					anchor: anchor,
+					wiki:   true,
+				})
+			}
 		}
 
 		rowH := max(float32(24), max(keyH+4, valH+2))
@@ -301,6 +323,7 @@ func layoutFrontmatterProps(env *layoutEnv, blk markdown.Block, x, width float32
 		botGap:      20,
 		shapes:      shapes,
 		frags:       frags,
+		fmLinks:     fmLinks,
 		hasFMToggle: true,
 		fmToggle:    toggleRect,
 		docStart:    blk.Start,
@@ -317,7 +340,20 @@ func appendPropScalarFrag(
 	x, y, width float32,
 	lineStart, lineEnd int,
 ) float32 {
-	sp := []ui.Span{{Text: text, Style: s.TextColor(col)}}
+	return appendPropScalarFragStyled(frags, env, text, st, s.TextColor(col), col, x, y, width, lineStart, lineEnd)
+}
+
+func appendPropScalarFragStyled(
+	frags *[]laidFragment,
+	env *layoutEnv,
+	text string,
+	st s.Attr,
+	spanStyle s.Attr,
+	col s.Color,
+	x, y, width float32,
+	lineStart, lineEnd int,
+) float32 {
+	sp := []ui.Span{{Text: text, Style: spanStyle}}
 	l := env.shaper(sp, st, width)
 	h := max(float32(20), l.Height)
 	var sm markdown.SourceMap
@@ -339,13 +375,29 @@ func appendPropScalarFrag(
 	return h
 }
 
-func formatFrontmatterValue(raw string) (display string, isLink bool) {
+func frontmatterLinkStyle(env *layoutEnv, target, anchor string) (s.Color, s.Attr) {
+	if res, ok := resolveInlineLink(env, target, anchor, true, false); ok && res.UnresolvedWiki {
+		c := env.pal.LinkUnresolved
+		return c, s.Of(s.TextColor(c), s.DottedUnderline(true), s.DecorationColor(c.Alpha(0.65)))
+	}
+	return env.pal.Accent, s.TextColor(env.pal.Accent)
+}
+
+func formatFrontmatterValue(raw string) (display, target, anchor string, isLink bool) {
 	if strings.HasPrefix(raw, "[[") && strings.HasSuffix(raw, "]]") && len(raw) > 4 {
 		inner := raw[2 : len(raw)-2]
-		if _, alias, ok := strings.Cut(inner, "|"); ok && strings.TrimSpace(alias) != "" {
-			return strings.TrimSpace(alias), true
+		targetRaw := inner
+		if before, alias, ok := strings.Cut(inner, "|"); ok {
+			targetRaw = before
+			display = strings.TrimSpace(alias)
 		}
-		return strings.TrimSpace(inner), true
+		target, anchor, _ = strings.Cut(strings.TrimSpace(targetRaw), "#")
+		target = strings.TrimSpace(target)
+		anchor = strings.TrimSpace(anchor)
+		if display == "" {
+			display = strings.TrimSpace(targetRaw)
+		}
+		return display, target, anchor, true
 	}
-	return raw, false
+	return raw, "", "", false
 }

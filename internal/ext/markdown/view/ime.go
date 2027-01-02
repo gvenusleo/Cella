@@ -4,6 +4,7 @@ import (
 	"unicode/utf8"
 
 	"cella/internal/app"
+	"cella/internal/core/ext"
 	"cella/internal/core/text"
 	"cella/internal/ext/markdown"
 	s "github.com/egoist/mygo/style"
@@ -34,7 +35,7 @@ func (c *imeClient) PrimarySelectionText() string {
 	return st.buf.Slice(st.sel.Min(), st.sel.Max())
 }
 
-// PointerCursor 按悬停位置返回对应系统光标（复选框为手型，滚动条为默认箭头，正文为 I-beam）。
+// PointerCursor 按悬停位置返回对应系统光标（复选框与可点击链接为手型，滚动条为默认箭头，正文为 I-beam）。
 func (c *imeClient) PointerCursor(x, y float32) s.CursorShape {
 	st := c.b.st
 	box := c.b.canvasEl.Bounds()
@@ -46,6 +47,16 @@ func (c *imeClient) PointerCursor(x, y float32) s.CursorShape {
 	}
 	if st.hitTestFrontmatterToggle(x, y) {
 		return s.CursorDefault
+	}
+	if fl, ok := st.hitTestFrontmatterLink(x, y); ok {
+		if !ext.IsExternalURL(fl.target) || (c.b.ctx != nil && c.b.ctx.Modifiers()&ui.Cmd != 0) {
+			return s.CursorPointer
+		}
+	}
+	if c.b.ctx != nil && c.b.ctx.Modifiers()&ui.Cmd != 0 {
+		if _, ok := st.hitTestBodyLink(x, y); ok {
+			return s.CursorPointer
+		}
 	}
 	if _, ok := st.hitTestTaskCheckbox(x, y); ok {
 		return s.CursorPointer

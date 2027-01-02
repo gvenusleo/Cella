@@ -409,6 +409,7 @@ func convertBlock(pdoc *parser.Document, idx int, src string, dl docLines, fm fr
 			}
 			rStart, rEnd := normalizeBlockSpan(rb, src, fm)
 			var cells []Inline
+			var cellRanges [][2]int
 			for cidx := range pdoc.Children(ridx) {
 				cb := pdoc.Block(cidx)
 				if cb == nil || cb.Kind != parser.TableCell {
@@ -417,12 +418,14 @@ func convertBlock(pdoc *parser.Document, idx int, src string, dl docLines, fm fr
 				cStart := clampInt(cb.Start, 0, len(src))
 				cEnd := clampInt(cb.End, cStart, len(src))
 				cells = append(cells, buildInline(pdoc.Inlines(cidx), src, cStart, cEnd, true))
+				cellRanges = append(cellRanges, [2]int{cStart, cEnd})
 			}
 			rows = append(rows, TableRow{
-				Start:  rStart,
-				End:    rEnd,
-				Header: rb.Header,
-				Cells:  cells,
+				Start:      rStart,
+				End:        rEnd,
+				Header:     rb.Header,
+				Cells:      cells,
+				CellRanges: cellRanges,
 			})
 		}
 		for _, r := range rows {

@@ -1,8 +1,13 @@
 package view
 
 import (
+	"strings"
+
 	"cella/internal/app"
+	"cella/internal/core/index"
+	"cella/internal/core/text"
 	"cella/internal/core/workspace"
+	"cella/internal/ext/markdown"
 	cellaUI "cella/internal/ui"
 	"cella/internal/ui/theme"
 	s "github.com/egoist/mygo/style"
@@ -128,11 +133,13 @@ func (r *Renderer) render(proj *cellaUI.Projection, paneID workspace.PaneID, doc
 	st.sourceMode = pp.SourceMode.Peek()
 
 	tableBarSig := ui.NewSignal(tableToolbarState{})
+	wikiSuggestSig := ui.NewSignalFunc(wikiSuggestState{}, equalWikiSuggest)
 	binding := &editorBinding{
-		proj:        &cellaProjAdapter{proj: proj, ctrl: proj.Ctrl},
-		st:          st,
-		ctx:         c,
-		tableBarSig: tableBarSig,
+		proj:           &cellaProjAdapter{proj: proj, ctrl: proj.Ctrl},
+		st:             st,
+		ctx:            c,
+		tableBarSig:    tableBarSig,
+		wikiSuggestSig: wikiSuggestSig,
 	}
 	st.repaintFn = binding.repaint
 	client := &imeClient{b: binding}
@@ -160,8 +167,11 @@ func (r *Renderer) render(proj *cellaUI.Projection, paneID workspace.PaneID, doc
 		st.hoverTableKey = -1
 	})
 
-	// 帧后钩子（MyGo 1.0 原生 ui.AfterFrame）：纯只读 Draw 之外同步表格悬浮工具栏并按需调度视口内图片解码。
+	// 帧后钩子（MyGo 1.0 原生 ui.AfterFrame）：纯只读 Draw 之外同步光标字节位置、表格悬浮工具栏并按需调度视口内图片解码。
 	ui.AfterFrame(func() {
+		if pp.CursorByte.Peek() != st.sel.Head {
+			pp.CursorByte.Set(st.sel.Head)
+		}
 		binding.syncTableToolbar()
 		binding.scheduleVisibleImages()
 	})
@@ -212,12 +222,14 @@ func (r *Renderer) render(proj *cellaUI.Projection, paneID workspace.PaneID, doc
 			}).
 			OnHover(func(in bool) {
 				st.pointerIn = in
-				if !in && (st.hoverOnCodeCard || st.hoverOnScrollbar || st.hoverOnFMToggle || st.hoverTableKey != -1) {
-					st.hoverOnCodeCard = false
-					st.hoverOnScrollbar = false
-					st.hoverOnFMToggle = false
-					st.hoverTableKey = -1
-					binding.repaint()
+				if !in {
+					if st.hoverOnCodeCard || st.hoverOnScrollbar || st.hoverOnFMToggle || st.hoverTableKey != -1 {
+						st.hoverOnCodeCard = false
+						st.hoverOnScrollbar = false
+						st.hoverOnFMToggle = false
+						st.hoverTableKey = -1
+						binding.repaint()
+					}
 				}
 			}).
 			OnPointerMove(binding.handleHoverMove).
@@ -236,10 +248,91 @@ func (r *Renderer) render(proj *cellaUI.Projection, paneID workspace.PaneID, doc
 			)
 
 		renderTableToolbar(c, binding, tableBarSig)
+		renderWikiSuggest(c, binding, wikiSuggestSig)
 	})
 
-	// 监听共享 Buffer 变更、本窗格独立模式切换与外观设置，增量刷新会话并触发单次重绘。
-	ui.Watch(func() [7]uint64 {
+	// 监听页内查找高亮变化（按 FindMatchesSeq 精确感知匹配内容更新，纯重绘不失效块级文本整形缓存）。
+	st.findMatches = pp.FindMatches.Peek()
+	st.findCurrent = pp.FindCurrentIdx.Peek()
+	ui.Watch(func() [3]uint64 {
+		if !pp.FindOpen.Get() {
+			return [3]uint64{0, 0, 0}
+		}
+		return [3]uint64{1, pp.FindMatchesSeq.Get(), uint64(pp.FindCurrentIdx.Get())}
+	}, func(_, _ [3]uint64) {
+		if pp.FindOpen.Peek() {
+			st.findMatches = pp.FindMatches.Peek()
+			st.findCurrent = pp.FindCurrentIdx.Peek()
+		} else {
+			st.findMatches = nil
+			st.findCurrent = 0
+		}
+		binding.repaint()
+	})
+
+	// 查找步进时将当前匹配滚动入视口（若命中位于折叠语法内则将光标落至匹配起点自动揭露）。
+	ui.Watch(pp.FindScrollSeq.Get, func(seq, prev uint64) {
+		if seq == prev || !pp.FindOpen.Peek() {
+			return
+		}
+		ms := pp.FindMatches.Peek()
+		idx := pp.FindCurrentIdx.Peek()
+		if idx < 0 || idx >= len(ms) || st.buf == nil {
+			return
+		}
+		m := ms[idx]
+		pos := st.buf.SnapToRuneBoundary(min(max(m.Start, 0), st.buf.Len()), false)
+		st.sel = text.Caret(pos)
+		st.active = true
+		st.laidValid = false
+		binding.ensureLayoutNow(false)
+		st.scrollCaretToBand(0.28)
+		binding.repaint()
+	})
+
+	// 查找条关闭（Esc / ×）时立即归还编辑器焦点。
+	ui.Watch(pp.FindRestoreFocus.Get, func(seq, prev uint64) {
+		if seq != prev && binding.canvasEl.Valid() {
+			binding.canvasEl.Focus()
+		}
+	})
+
+	// 监听来自全文检索、反链、大纲与锚点链接的精准跳转请求。
+	applyJumpIfMatched := func(jt cellaUI.DocJumpTarget) {
+		if jt.Seq == 0 || jt.Seq == st.lastJumpSeq || jt.DocPath != st.docPath || st.buf == nil {
+			return
+		}
+		if jt.PaneID != 0 && jt.PaneID != paneID {
+			return
+		}
+		st.lastJumpSeq = jt.Seq
+		proj.PendingJump.Set(cellaUI.DocJumpTarget{})
+		if st.parseInFlight && st.doc == nil {
+			st.pendingJump = jt
+			st.pendingJumpActive = true
+		} else {
+			st.pendingJumpActive = false
+		}
+		target := resolveJumpOffset(st, jt)
+		st.sel = text.Caret(target)
+		st.active = true
+		st.laidValid = false
+		binding.ensureLayoutNow(false)
+		st.scrollCaretToBand(0.22)
+		if binding.canvasEl.Valid() {
+			binding.canvasEl.Focus()
+		}
+		binding.repaint()
+	}
+	ui.AfterFrame(func() {
+		applyJumpIfMatched(proj.PendingJump.Peek())
+	})
+	ui.Watch(proj.PendingJump.Get, func(cur, _ cellaUI.DocJumpTarget) {
+		applyJumpIfMatched(cur)
+	})
+
+	// 监听共享 Buffer 变更、本窗格独立模式切换、索引解析代际与外观设置，增量刷新会话并触发单次重绘。
+	ui.Watch(func() [8]uint64 {
 		var modeBit, lockBit uint64
 		if pp.SourceMode.Get() {
 			modeBit = 1
@@ -247,7 +340,7 @@ func (r *Renderer) render(proj *cellaUI.Projection, paneID workspace.PaneID, doc
 		if pp.DocLocked.Get() {
 			lockBit = 1
 		}
-		return [7]uint64{
+		return [8]uint64{
 			pp.DocSyncSeq.Get(),
 			modeBit,
 			lockBit,
@@ -255,12 +348,18 @@ func (r *Renderer) render(proj *cellaUI.Projection, paneID workspace.PaneID, doc
 			hashString64(string(proj.ThemeMode.Get())),
 			hashString64(proj.ProseFont.Get()),
 			hashString64(proj.MonoFont.Get()),
+			proj.IndexResolveGen.Get(),
 		}
-	}, func(_, _ [7]uint64) {
+	}, func(_, _ [8]uint64) {
 		sess := proj.Ctrl.Session(st.docPath)
 		localEdited := false
 		if sess != nil {
 			_, localEdited = st.syncFromSession(sess, proj.Ctrl.VaultGen())
+		}
+		if idxResGen := proj.IndexResolveGen.Peek(); idxResGen != st.lastIndexResolveGen {
+			st.lastIndexResolveGen = idxResGen
+			st.resolveGen++
+			st.laidValid = false
 		}
 		nextSource := pp.SourceMode.Peek()
 		if st.sourceMode != nextSource {
@@ -277,4 +376,51 @@ func (r *Renderer) render(proj *cellaUI.Projection, paneID workspace.PaneID, doc
 		}
 		binding.repaint()
 	})
+}
+
+// resolveJumpOffset 将跳转请求映射为当前 Buffer 内的合法 UTF-8 字节偏移：
+// 优先匹配标题锚点；其次在 BlockStart 附近局部查找搜索词以应对文档已编辑；否则安全钳制至目标偏移。
+func resolveJumpOffset(st *editorSession, jt cellaUI.DocJumpTarget) int {
+	if st == nil || st.buf == nil {
+		return 0
+	}
+	src := st.buf.String()
+	if jt.Anchor != "" && st.ctrl != nil && st.ctrl.Index() != nil {
+		headings := st.ctrl.Index().Headings(st.docPath)
+		if off, ok := index.MatchHeadingOffset(headings, jt.Anchor); ok {
+			return st.buf.SnapToRuneBoundary(min(max(off, 0), st.buf.Len()), false)
+		}
+		// 若索引尚无记录，从当前解析快照直接回退匹配标题。
+		if st.doc != nil {
+			wantSlug := index.NormalizeHeadingSlug(jt.Anchor)
+			for _, blk := range st.doc.Blocks {
+				if blk.Kind != markdown.BlockHeading {
+					continue
+				}
+				txt := strings.TrimSpace(blk.Inline.Text)
+				if strings.EqualFold(txt, jt.Anchor) || (wantSlug != "" && index.NormalizeHeadingSlug(txt) == wantSlug) {
+					return st.buf.SnapToRuneBoundary(min(max(blk.Start, 0), st.buf.Len()), false)
+				}
+			}
+		}
+	}
+	base := min(max(jt.ByteOffset, 0), len(src))
+	if jt.Query != "" {
+		// 优先在命中块自身起点向后 [base, base+2048] 定位，避免前一段落的同词截胡；
+		// 仅当块内未命中（如文档头部轻微删改前移）再回退 [base-64, base+2048] 与全文。
+		winE := st.buf.SnapToRuneBoundary(min(len(src), base+2048), false)
+		if pos, _, ok := index.FindSubstringFold(src[base:winE], jt.Query); ok {
+			return st.buf.SnapToRuneBoundary(base+pos, false)
+		}
+		winS := st.buf.SnapToRuneBoundary(max(0, base-64), false)
+		if winS < base {
+			if pos, _, ok := index.FindSubstringFold(src[winS:winE], jt.Query); ok {
+				return st.buf.SnapToRuneBoundary(winS+pos, false)
+			}
+		}
+		if pos, _, ok := index.FindSubstringFold(src, jt.Query); ok {
+			return st.buf.SnapToRuneBoundary(pos, false)
+		}
+	}
+	return st.buf.SnapToRuneBoundary(base, false)
 }

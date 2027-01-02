@@ -34,6 +34,15 @@ var (
 // DocKind 标识文档的领域形态，同时作为 ui.ViewRegistry 绑定原生视图的稳定键。
 type DocKind string
 
+// IsExternalURL 判断目标字符串是否属于允许外部浏览器/邮件客户端打开的安全外部协议。
+// 严禁将 file://、ftp:// 或任意本地协议视作外部安全链接。
+func IsExternalURL(dest string) bool {
+	lower := strings.ToLower(strings.TrimSpace(dest))
+	return strings.HasPrefix(lower, "http://") ||
+		strings.HasPrefix(lower, "https://") ||
+		strings.HasPrefix(lower, "mailto:")
+}
+
 // Manifest 描述内置扩展的元数据与默认启停策略。
 type Manifest struct {
 	ID             string
@@ -108,22 +117,37 @@ type ExtractedHeading struct {
 	ByteOffset int
 }
 
-// ExtractedLink 表示从文档中提取出的出链或嵌入引用。
+// ExtractedLink 表示从文档中提取出的出链或嵌入引用，偏移统一为归一化 UTF-8 左闭右开字节区间。
 type ExtractedLink struct {
-	Target  string
-	Display string
-	Anchor  string
-	Embed   bool
-	Wiki    bool
+	Target      string // 目标路径或笔记名（不含 #锚点）
+	Display     string // 展示文字或别名
+	Anchor      string // 可选片段锚点（不含 #）
+	Embed       bool   // true 表示图片或 ![[...]] 嵌入
+	Wiki        bool   // true 表示 [[...]] / ![[...]] 双链语法
+	Start       int    // 完整链接语法起点
+	End         int    // 完整链接语法终点
+	TargetStart int    // 可改写目标路径起点（引用式正文中调用处为 0，由对应定义行承载改写）
+	TargetEnd   int    // 可改写目标路径终点
+	Line        int    // 1-based 行号，供反链展示与辅助定位
+	Context     string // 限长上下文摘录，供反链面板直接显示
+}
+
+// PlainSegment 记录单个文档块的可见纯文本及其在归一化原文中的起始字节偏移，
+// 供全文检索截取干净摘要并在跳转后于目标文档附近做局部精准匹配。
+type PlainSegment struct {
+	BlockStart int
+	Text       string
 }
 
 // ExtractedDoc 是 IndexExtractor 产出的结构化索引摘要，供 core/index 消费。
 type ExtractedDoc struct {
-	Title      string
-	PlainText  string
-	Headings   []ExtractedHeading
-	Links      []ExtractedLink
-	Properties map[string]any
+	Title         string
+	Aliases       []string
+	PlainText     string
+	PlainSegments []PlainSegment
+	Headings      []ExtractedHeading
+	Links         []ExtractedLink
+	Properties    map[string]any
 }
 
 // IndexExtractor 从文档输入中提取标题、正文、链接与属性供派生索引使用。
@@ -132,10 +156,25 @@ type IndexExtractor interface {
 	Extract(src ContentSource) (ExtractedDoc, error)
 }
 
+// LinkRewriteTarget 描述经 core/index 消歧算出的单条出链改写指令。
+type LinkRewriteTarget struct {
+	Link    ExtractedLink
+	NewDest string // 空字符串表示保持原文不变
+}
+
+// LinkRewriter 为支持跨目录移动与重命名自动改链的扩展提供原文事务生成能力，
+// 由 core/index 负责目标路径解析与消歧，扩展仅负责对应文档语法的精确原文改写；
+// 返回可安全应用的非重叠变更切片以及因校验或语法受限而跳过的目标条数。
+type LinkRewriter interface {
+	Extensions() []string
+	RewriteLinks(src string, targets []LinkRewriteTarget) (changes []text.Change, skipped int)
+}
+
 // CommandSpec 描述扩展向命令面板暴露的一条领域命令。
 type CommandSpec struct {
 	ID       string
 	Title    string
+	Keywords string
 	Shortcut string
 	Category string
 }
@@ -152,6 +191,7 @@ type CreatorSpec struct {
 type Host interface {
 	RegisterSessionFactory(f SessionFactory)
 	RegisterIndexExtractor(e IndexExtractor)
+	RegisterLinkRewriter(r LinkRewriter)
 	RegisterCommand(cmd CommandSpec)
 	RegisterCreator(cr CreatorSpec)
 }
@@ -181,6 +221,11 @@ type boundExtractor struct {
 	exts      []string // 预归一化后的小写后缀
 }
 
+type boundRewriter struct {
+	rewriter LinkRewriter
+	exts     []string // 预归一化后的小写后缀
+}
+
 type entry struct {
 	ext       Extension
 	manifest  Manifest
@@ -189,6 +234,7 @@ type entry struct {
 	done      chan struct{}
 	factories []boundFactory
 	extracts  []boundExtractor
+	rewriters []boundRewriter
 	commands  []CommandSpec
 	creators  []CreatorSpec
 }
@@ -302,6 +348,7 @@ func (r *Registry) Enable(ctx context.Context, id string) error {
 	}
 	ent.factories = host.factories
 	ent.extracts = host.extracts
+	ent.rewriters = host.rewriters
 	ent.commands = host.commands
 	ent.creators = host.creators
 	ent.state = stateActive
@@ -510,6 +557,33 @@ func (r *Registry) IndexExtractorForPath(docPath string) (IndexExtractor, string
 	return best, bestID, best != nil
 }
 
+// LinkRewriterForPath 按最长后缀匹配返回活跃扩展中对应路径的链接改写器与所属扩展 ID。
+func (r *Registry) LinkRewriterForPath(docPath string) (LinkRewriter, string, bool) {
+	lowerBase := strings.ToLower(path.Base(strings.ReplaceAll(docPath, "\\", "/")))
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var (
+		best    LinkRewriter
+		bestID  string
+		bestLen int
+	)
+	for _, id := range r.order {
+		ent := r.entries[id]
+		if ent.state != stateActive {
+			continue
+		}
+		for _, br := range ent.rewriters {
+			if n := matchLongestSuffix(lowerBase, br.exts); n > bestLen {
+				best = br.rewriter
+				bestID = id
+				bestLen = n
+			}
+		}
+	}
+	return best, bestID, best != nil
+}
+
 // Commands 汇总所有活跃扩展暴露的命令（禁用扩展零暴露）。
 func (r *Registry) Commands() []CommandSpec {
 	r.mu.RLock()
@@ -543,6 +617,7 @@ func (r *Registry) Creators() []CreatorSpec {
 func (e *entry) clearSlots() {
 	e.factories = nil
 	e.extracts = nil
+	e.rewriters = nil
 	e.commands = nil
 	e.creators = nil
 }
@@ -553,6 +628,7 @@ type scopedHost struct {
 	sealed    bool
 	factories []boundFactory
 	extracts  []boundExtractor
+	rewriters []boundRewriter
 	commands  []CommandSpec
 	creators  []CreatorSpec
 }
@@ -590,6 +666,21 @@ func (h *scopedHost) RegisterIndexExtractor(e IndexExtractor) {
 	h.extracts = append(h.extracts, boundExtractor{
 		extractor: e,
 		exts:      normalizeExts(e.Extensions()),
+	})
+}
+
+func (h *scopedHost) RegisterLinkRewriter(r LinkRewriter) {
+	if r == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.sealed {
+		return
+	}
+	h.rewriters = append(h.rewriters, boundRewriter{
+		rewriter: r,
+		exts:     normalizeExts(r.Extensions()),
 	})
 }
 

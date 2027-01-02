@@ -19,6 +19,7 @@ func renderPaneIsland(
 	winSize ui.Reader[ui.Size],
 	titleBar ui.Reader[ui.TitleBar],
 	sidebarSlotW *ui.Memo[float32],
+	inspectorSlotW *ui.Memo[float32],
 ) {
 	ui.Column().
 		OnPointer(func(ev ui.PointerEvent) {
@@ -40,7 +41,7 @@ func renderPaneIsland(
 			}),
 		).
 		Children(func() {
-			renderPaneTopBar(proj, pp, layoutMemo, winSize, titleBar, sidebarSlotW)
+			renderPaneTopBar(proj, pp, layoutMemo, winSize, titleBar, sidebarSlotW, inspectorSlotW)
 			renderPaneStatusBanners(proj, pp, layoutMemo)
 			renderPaneDocumentArea(proj, pp)
 		})
@@ -53,6 +54,7 @@ func renderPaneTopBar(
 	winSize ui.Reader[ui.Size],
 	titleBar ui.Reader[ui.TitleBar],
 	sidebarSlotW *ui.Memo[float32],
+	inspectorSlotW *ui.Memo[float32],
 ) {
 	c := ui.Current()
 	suppressTabChange := false
@@ -116,7 +118,7 @@ func renderPaneTopBar(
 			s.Dynamic(func() s.Attr {
 				tb := titleBar.Get()
 				r, _ := layoutMemo.Get().RectOf(pp.ID)
-				cw := max(0, winSize.Get().Width-theme.IslandMargin*2-sidebarSlotW.Get())
+				cw := max(0, winSize.Get().Width-theme.IslandMargin*2-sidebarSlotW.Get()-inspectorSlotW.Get())
 
 				// 仅左上角顶排岛参与固定侧栏按钮避让；其余拆出岛保持标准 TabInset（7 DIP）。
 				leftPad := theme.TabInset
@@ -126,10 +128,10 @@ func renderPaneTopBar(
 					leftPad = max(theme.TabInset, btnRight+theme.SidebarBtnGap-mainX)
 				}
 
-				// 仅右上角顶排岛避让 Windows/Linux 右侧系统窗口按钮。
+				// 最右上角顶排岛在抽屉收起或滑动过程中连续插值避让 Windows/Linux 右侧系统窗口按钮，无跳变。
 				rightPad := float32(8)
 				if r.Y < 1 && tb.Right > 0 && (cw <= 0 || r.X+r.W >= cw-1) {
-					rightPad = max(rightPad, tb.Right+6-theme.IslandMargin)
+					rightPad = max(rightPad, tb.Right+6-theme.IslandMargin-inspectorSlotW.Get())
 				}
 				return s.Padding(0, rightPad, 0, leftPad)
 			}),
@@ -597,6 +599,47 @@ func renderPaneTopBar(
 				})
 		})
 
+		// 仅最右上角顶排内容岛右端提供极简检视抽屉开关按钮（26×26，避免多窗格重复堆砌按钮）。
+		isTopRightPane := func() bool {
+			r, ok := layoutMemo.Get().RectOf(pp.ID)
+			if !ok || r.Y >= 1 {
+				return false
+			}
+			cw := max(0, winSize.Get().Width-theme.IslandMargin*2-sidebarSlotW.Get()-inspectorSlotW.Get())
+			return cw <= 0 || r.X+r.W >= cw-1
+		}
+		ui.Show(isTopRightPane, func() {
+			inspHovered := ui.NewSignal(false)
+			ui.ButtonBase().
+				Label("切换右侧检视抽屉").
+				Tooltip("检视抽屉  "+ui.ShortcutText(ui.Cmd|ui.Shift, ui.KeyBackslash)).
+				OnHover(inspHovered.Set).
+				OnClick(func() {
+					proj.Ctrl.Dispatch(app.ToggleInspectorCmd{})
+				}).
+				Style(
+					s.Width(theme.SidebarBtnSize),
+					s.Height(theme.SidebarBtnSize),
+					s.Radius(theme.RadiusRow),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.NoShrink(true),
+					s.TextColor(s.Palette.TextMuted),
+					s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
+					s.Pressed(s.Background(s.Palette.SurfacePressed)),
+				).
+				Children(func() {
+					ui.Box().Style(s.ScaleX(-1)).Children(func() {
+						theme.IconSidebar.View(theme.IconOptions{
+							Size:       16,
+							Color:      s.Palette.TextMuted,
+							HoverColor: s.Palette.Text,
+							Hovered:    inspHovered,
+						})
+					})
+				})
+		})
+
 		// 标签栏拖拽重排/跨窗格移入时的 2 DIP 强调色插入指示竖线。
 		ui.Show(func() bool { return insertBarX.Get() >= 0 }, func() {
 			ui.Box().
@@ -837,6 +880,7 @@ func renderPaneDocumentArea(proj *Projection, pp *PaneProjection) {
 			renderEmptyDocumentState(proj, pp)
 		})
 
+		renderPaneFindBar(proj, pp)
 		renderSplitPreviewOverlay(c, dropZoneSig)
 	})
 }

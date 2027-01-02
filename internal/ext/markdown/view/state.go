@@ -14,6 +14,7 @@ import (
 	"cella/internal/core/text"
 	"cella/internal/core/workspace"
 	"cella/internal/ext/markdown"
+	cellaUI "cella/internal/ui"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -112,14 +113,23 @@ type editorSession struct {
 	unmarkRev        uint64
 	unmarkRange      [2]int // UnmarkText 提交后的字节范围，供 GTK/IMM32 紧随的 ReplaceText 合并单步撤销
 
+	// 页内查找高亮快照（仅绘制层叠加，不失效块级文本整形缓存）
+	findMatches       []cellaUI.FindMatch
+	findCurrent       int
+	lastJumpSeq       uint64
+	pendingJumpActive bool
+	pendingJump       cellaUI.DocJumpTarget
+
 	// 会话级排版缓存与失效代际
-	cache      map[cacheKey]*laidBlock
-	themeGen   uint64
-	themeSig   string
-	fontGen    uint64
-	fontSig    string
-	assetGen   uint64
-	resolveGen uint64
+	cache               map[cacheKey]*laidBlock
+	themeGen            uint64
+	themeSig            string
+	fontGen             uint64
+	fontSig             string
+	assetGen            uint64
+	resolveGen          uint64
+	lastIndexResolveGen uint64
+	wikiDismissedAt     int
 
 	// 大文档后台快照解析协调（仅主线程读写；后台协程仅持只读 *text.Snapshot 与独立 Engine）
 	postFn        func(func())
@@ -149,21 +159,23 @@ type editorSession struct {
 
 func newEditorSession(paneID workspace.PaneID, vaultGen uint64, ctrl *app.Controller, images *imageStore, sess *app.DocSession, postFn func(func())) *editorSession {
 	st := &editorSession{
-		vaultGen:      vaultGen,
-		paneID:        paneID,
-		sessID:        sess.ID,
-		docPath:       sess.DocPath,
-		ctrl:          ctrl,
-		images:        images,
-		engine:        markdown.NewEngine(),
-		cache:         make(map[cacheKey]*laidBlock),
-		tableScrollX:  make(map[int]float32),
-		hoverTableKey: -1,
-		postFn:        postFn,
-		resolveGen:    1,
-		themeGen:      1,
-		fontGen:       1,
-		assetGen:      1,
+		vaultGen:            vaultGen,
+		paneID:              paneID,
+		sessID:              sess.ID,
+		docPath:             sess.DocPath,
+		ctrl:                ctrl,
+		images:              images,
+		engine:              markdown.NewEngine(),
+		cache:               make(map[cacheKey]*laidBlock),
+		tableScrollX:        make(map[int]float32),
+		hoverTableKey:       -1,
+		wikiDismissedAt:     -1,
+		postFn:              postFn,
+		resolveGen:          1,
+		lastIndexResolveGen: ctrl.IndexResolveGen(),
+		themeGen:            1,
+		fontGen:             1,
+		assetGen:            1,
 	}
 	st.syncFromSession(sess, vaultGen)
 	return st
@@ -293,6 +305,11 @@ func (st *editorSession) applyAsyncParseResult(vaultGen uint64, sessID app.Sessi
 			st.resolveGen++
 		}
 		st.drift.Reset(doc.Revision)
+		if st.pendingJumpActive && st.buf != nil {
+			target := resolveJumpOffset(st, st.pendingJump)
+			st.sel = text.Caret(target)
+			st.active = true
+		}
 	}
 	st.laidValid = false
 	if st.parseNeedNext {
@@ -339,6 +356,7 @@ func (st *editorSession) syncFromSession(sess *app.DocSession, vaultGen uint64) 
 		st.hoverTableKey = -1
 		st.hoverOnFMToggle = false
 		st.frontmatterCollapsed = false
+		st.pendingJumpActive = false
 		st.clearComposingLocal()
 		st.sel = text.Caret(0)
 		st.affinity = ui.TextDownstream
@@ -368,8 +386,8 @@ func (st *editorSession) syncFromSession(sess *app.DocSession, vaultGen uint64) 
 				if len(ent.Tx.Changes) == 0 {
 					continue
 				}
-				if ent.OriginPaneID == 0 || ent.OriginPaneID == st.paneID {
-					// 本窗格发起的编辑/撤销/重做直接采纳目标选区。
+				if !ent.MapAllPanes && (ent.OriginPaneID == 0 || ent.OriginPaneID == st.paneID) {
+					// 本窗格发起的编辑/撤销/重做直接采纳目标选区；系统级全窗格改写（MapAllPanes=true）始终走偏移映射。
 					st.sel = ent.Tx.AfterSel
 					localEdited = true
 				} else {

@@ -15,7 +15,16 @@ type CommandID string
 const (
 	CmdOpenVault        CommandID = "vault.open"
 	CmdToggleSidebar    CommandID = "view.toggle-sidebar"
+	CmdToggleInspector  CommandID = "view.toggle-inspector"
 	CmdToggleSourceMode CommandID = "view.toggle-source-mode"
+	CmdSplitHorizontal  CommandID = "pane.split-horizontal"
+	CmdSplitVertical    CommandID = "pane.split-vertical"
+	CmdClosePane        CommandID = "pane.close"
+	CmdQuickOpen        CommandID = "search.quick-open"
+	CmdGlobalSearch     CommandID = "search.global"
+	CmdFindInDoc        CommandID = "edit.find"
+	CmdReplaceInDoc     CommandID = "edit.replace"
+	CmdRebuildIndex     CommandID = "index.rebuild"
 	CmdOpenSettings     CommandID = "view.open-settings"
 	CmdNewNote          CommandID = "doc.new-note"
 	CmdNewFolder        CommandID = "doc.new-folder"
@@ -54,6 +63,30 @@ type SetSidebarWidthCmd struct {
 
 func (SetSidebarWidthCmd) isCommand() {}
 
+// ToggleInspectorCmd 切换右侧按需检视抽屉的持久化展开偏好。
+type ToggleInspectorCmd struct{}
+
+func (ToggleInspectorCmd) isCommand() {}
+
+// SetInspectorWidthCmd 调整右侧检视抽屉宽度。
+type SetInspectorWidthCmd struct {
+	Width float32
+}
+
+func (SetInspectorWidthCmd) isCommand() {}
+
+// SetInspectorTabCmd 切换右侧检视抽屉活动标签（"outline" | "backlinks" | "info"）。
+type SetInspectorTabCmd struct {
+	Tab string
+}
+
+func (SetInspectorTabCmd) isCommand() {}
+
+// RebuildIndexCmd 删除磁盘索引快照并触发全量索引重建。
+type RebuildIndexCmd struct{}
+
+func (RebuildIndexCmd) isCommand() {}
+
 // OpenDocCmd 在当前或指定窗格打开文档。
 type OpenDocCmd struct {
 	PaneID  workspace.PaneID // 0 表示当前活动窗格
@@ -62,10 +95,12 @@ type OpenDocCmd struct {
 
 func (OpenDocCmd) isCommand() {}
 
-// CreateDocCmd 创建新文档并在当前窗格打开。
+// CreateDocCmd 创建新文档并在指定（或当前活动）窗格打开。
 type CreateDocCmd struct {
-	DocPath string
-	Initial string
+	PaneID       workspace.PaneID // 0 表示当前活动窗格
+	DocPath      string
+	Initial      string
+	OpenIfExists bool // true 时若文件已存在则直接打开而不报错
 }
 
 func (CreateDocCmd) isCommand() {}
@@ -223,6 +258,17 @@ type ApplyDocChangesCmd struct {
 }
 
 func (ApplyDocChangesCmd) isCommand() {}
+
+// ReplaceDocMatchesCmd 对指定文档执行页内单处或全部查找替换，由控制器按文档类型统一更新 Buffer 与撤销栈。
+type ReplaceDocMatchesCmd struct {
+	OriginPaneID workspace.PaneID
+	DocPath      string
+	Changes      []text.Change
+	BeforeSel    text.Selection
+	AfterSel     text.Selection
+}
+
+func (ReplaceDocMatchesCmd) isCommand() {}
 
 // PasteImageCmd 将剪贴板图片字节或本地图片文件异步独占保存至当前 Vault 附件目录，
 // 落盘成功后校验 Vault 代际、重载代次与文本修订，通过 FormatLink 格式化为目标文档语法后原子写入。

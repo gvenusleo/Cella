@@ -35,7 +35,12 @@ type Palette struct {
 	Selected          s.Color
 	SelectedInactive  s.Color
 	SelectedUnfocused s.Color
+	SelectionInactive s.Color
 	CurrentFile       s.Color
+	SearchMatch       s.Color
+	SearchCurrent     s.Color
+	LinkUnresolved    s.Color
+	LinkBroken        s.Color
 	TabFill           s.Color
 	TabDivider        s.Color
 	SegmentTrack      s.Color
@@ -202,7 +207,12 @@ func derivePalette(p Palette) Palette {
 		p.Selected = p.AccentFill.Alpha(0.16)
 		p.SelectedInactive = black.Alpha(0.07)
 		p.SelectedUnfocused = p.AccentFill.Alpha(0.08)
+		p.SelectionInactive = p.Selection.Mix(black.Mix(p.Card, 0.92), 0.70)
 		p.CurrentFile = black.Alpha(0.07)
+		p.SearchMatch = s.Hex("#F5C542").Alpha(0.24)
+		p.SearchCurrent = s.Hex("#FF9F1C").Alpha(0.58)
+		p.LinkUnresolved = p.Accent.Alpha(0.72)
+		p.LinkBroken = p.Warning.Mix(p.Error, 0.30)
 		p.TabFill = p.AccentFill.Alpha(0.10)
 		p.TabDivider = black.Alpha(0.10)
 		p.SegmentTrack = black.Alpha(0.055)
@@ -241,7 +251,12 @@ func derivePalette(p Palette) Palette {
 	p.Selected = p.AccentFill.Alpha(0.32)
 	p.SelectedInactive = white.Alpha(0.10)
 	p.SelectedUnfocused = p.AccentFill.Alpha(0.16)
+	p.SelectionInactive = p.Selection.Mix(white.Mix(p.Card, 0.88), 0.70)
 	p.CurrentFile = white.Alpha(0.08)
+	p.SearchMatch = s.Hex("#E8B34A").Alpha(0.20)
+	p.SearchCurrent = s.Hex("#FF9F1C").Alpha(0.48)
+	p.LinkUnresolved = p.Accent.Alpha(0.74)
+	p.LinkBroken = p.Warning.Mix(p.Error, 0.30)
 	p.TabFill = p.AccentFill.Alpha(0.24)
 	p.TabDivider = white.Alpha(0.08)
 	p.SegmentTrack = white.Alpha(0.06)

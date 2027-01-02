@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"cella/internal/core/ext"
 	"cella/internal/core/vault"
 	"cella/internal/core/workspace"
 )
@@ -101,12 +102,19 @@ func (c *Controller) startSave(s *DocSession) {
 			conflict = errors.Is(err, vault.ErrConflict)
 			deleted = errors.Is(err, vault.ErrDeleted)
 		}
+		var savedDoc *ext.ExtractedDoc
+		if err == nil {
+			if extracted, ok := c.extractTextForIndex(docPath, snap.Text); ok {
+				savedDoc = &extracted
+			}
+		}
 		c.postEvent(SaveResultEvent{
 			VaultGen:  scope.gen,
 			SessionID: sid,
 			DocPath:   docPath,
 			TargetRev: targetRev,
 			Stamp:     stamp,
+			SavedDoc:  savedDoc,
 			Err:       err,
 			Conflict:  conflict,
 			Deleted:   deleted,
@@ -130,11 +138,13 @@ func (c *Controller) applySaveResult(e SaveResultEvent) {
 		s.SavedRev = e.TargetRev
 		stampCopy := e.Stamp
 		s.Stamp = &stampCopy
+		s.checkSeq++
 		s.Conflict = ConflictNone
 		s.ForceOverwrite = false
 		s.RecreateOnly = false
 		s.SaveErr = ""
 		s.RetryBackoff = 0
+		c.onDocSavedForIndex(s, e.Stamp, e.SavedDoc)
 
 		// 若写盘期间又有新编辑且不在 IME 组字中，立即串联下一轮保存；否则先补做期间收到的监听对账再推进挂起操作。
 		if s.Dirty() && !s.Composing {
@@ -214,11 +224,18 @@ func (c *Controller) resolveConflict(docPath string, action ConflictAction) {
 		expectedRev := s.Buf.Revision()
 		scope.wg.Go(func() {
 			content, stamp, err := scope.v.ReadText(docPath)
+			var loadedDoc *ext.ExtractedDoc
+			if err == nil {
+				if extracted, ok := c.extractTextForIndex(docPath, content); ok {
+					loadedDoc = &extracted
+				}
+			}
 			c.postEvent(DocLoadedEvent{
 				VaultGen:    scope.gen,
 				DocPath:     docPath,
 				Text:        content,
 				Stamp:       stamp,
+				LoadedDoc:   loadedDoc,
 				Err:         err,
 				IsReload:    true,
 				SessionID:   sid,
@@ -281,6 +298,8 @@ func (c *Controller) applyWatchBatch(e WatchBatchEvent) {
 	c.triggerScan()
 
 	checked := make(map[string]bool)
+	var watchPaths []string
+	seenWatch := make(map[string]bool)
 	assetChanged := false
 	for _, ch := range e.Changes {
 		candidates := []string{ch.Path}
@@ -291,6 +310,10 @@ func (c *Controller) applyWatchBatch(e WatchBatchEvent) {
 			cleaned, err := vault.CleanDocPath(raw)
 			if err != nil {
 				continue
+			}
+			if !seenWatch[cleaned] {
+				seenWatch[cleaned] = true
+				watchPaths = append(watchPaths, cleaned)
 			}
 			if c.recordAssetChange(cleaned) {
 				assetChanged = true
@@ -312,6 +335,9 @@ func (c *Controller) applyWatchBatch(e WatchBatchEvent) {
 			c.checkSessionAgainstDisk(s)
 		}
 	}
+	if len(watchPaths) > 0 {
+		c.reextractDiskPaths(watchPaths)
+	}
 	if assetChanged {
 		c.notify()
 	}
@@ -321,15 +347,26 @@ func (c *Controller) checkSessionAgainstDisk(s *DocSession) {
 	if c.scope == nil || s == nil {
 		return
 	}
+	if s.checkingDisk {
+		// 单飞合并连续监听事件：当前核验回执收口后再串行补读一次，绝不丢失后续外部写入。
+		s.watchDirty = true
+		return
+	}
+	s.checkingDisk = true
+	s.checkReqSeq++
 	scope := c.scope
 	sid := s.ID
 	docPath := s.DocPath
+	checkSeq := s.checkSeq
+	reqSeq := s.checkReqSeq
 	scope.wg.Go(func() {
 		content, stamp, err := scope.v.ReadText(docPath)
 		c.postEvent(ExternalCheckEvent{
 			VaultGen:  scope.gen,
 			SessionID: sid,
 			DocPath:   docPath,
+			CheckSeq:  checkSeq,
+			ReqSeq:    reqSeq,
 			Text:      content,
 			Stamp:     stamp,
 			Deleted:   errors.Is(err, os.ErrNotExist),
@@ -343,12 +380,28 @@ func (c *Controller) applyExternalCheck(e ExternalCheckEvent) {
 		return
 	}
 	s := c.byID[e.SessionID]
-	if s == nil || s.Saving || s.DocPath != e.DocPath || s.Buf == nil {
+	if s == nil {
 		return
 	}
-	if s.FileOpLocked || s.Composing {
-		// 文件操作锁定或组字在途：绝不静默误判外部删除或清空输入，保留待补核标记在解除后按最新路径重核。
+	if e.ReqSeq != 0 && e.ReqSeq == s.checkReqSeq {
+		s.checkingDisk = false
+	}
+	defer func() {
+		if s.watchDirty && !s.checkingDisk && !s.Saving && !s.FileOpLocked && !s.Composing && c.byID[s.ID] == s {
+			s.watchDirty = false
+			c.checkSessionAgainstDisk(s)
+		}
+	}()
+
+	if s.Buf == nil || s.DocPath != e.DocPath {
+		return
+	}
+	if s.Saving || s.FileOpLocked || s.Composing {
+		// 保存、文件操作锁定或组字在途：绝不静默误判外部删除或清空输入，保留待补核标记在解除后重核。
 		s.watchDirty = true
+		return
+	}
+	if e.CheckSeq != s.checkSeq {
 		return
 	}
 
@@ -373,12 +426,17 @@ func (c *Controller) applyExternalCheck(e ExternalCheckEvent) {
 	}
 
 	if !s.Dirty() {
-		// 干净文档收到真实外部更新：直接无损静默刷新内存缓冲。
+		// 干净文档收到真实外部更新：直接无损静默刷新内存缓冲，并同步刷新磁盘索引基准。
+		var loadedDoc *ext.ExtractedDoc
+		if extracted, ok := c.extractTextForIndex(e.DocPath, e.Text); ok {
+			loadedDoc = &extracted
+		}
 		c.applyDocLoaded(DocLoadedEvent{
 			VaultGen:    e.VaultGen,
 			DocPath:     e.DocPath,
 			Text:        e.Text,
 			Stamp:       e.Stamp,
+			LoadedDoc:   loadedDoc,
 			IsReload:    true,
 			SessionID:   s.ID,
 			ExpectedRev: s.Buf.Revision(),
@@ -484,10 +542,15 @@ func (c *Controller) finishCloseTabs(paneID workspace.PaneID, tabIDs []workspace
 	for _, docPath := range docs {
 		if docPath != "" && c.countTabsForDoc(docPath) == 0 {
 			delete(c.loadErrs, docPath)
+			delete(c.pendingOpenAfterRewrite, docPath)
 			if s := c.sessions[docPath]; s != nil {
 				s.stopAutoSave()
+				s.stopOverlayIndex()
 				delete(c.byID, s.ID)
 				delete(c.sessions, docPath)
+			}
+			if c.idx != nil {
+				c.idx.ClearOverlayDoc(docPath)
 			}
 		}
 	}
@@ -665,6 +728,7 @@ func (c *Controller) executePendingAction(discard bool) {
 		c.finishCloseTabs(act.paneID, act.tabIDs)
 	case PendingCloseWindow:
 		c.persistVaultStateSync()
+		c.persistIndexSnapshotSync()
 		c.closeCurrentVault()
 		c.closingNow = true
 		if c.host != nil {
@@ -672,6 +736,7 @@ func (c *Controller) executePendingAction(discard bool) {
 		}
 	case PendingQuitApp:
 		c.persistVaultStateSync()
+		c.persistIndexSnapshotSync()
 		c.closeCurrentVault()
 		c.closingNow = true
 		if c.host != nil {

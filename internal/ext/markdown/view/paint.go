@@ -3,6 +3,7 @@ package view
 import (
 	"time"
 
+	cellaUI "cella/internal/ui"
 	"cella/internal/ui/theme"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -40,6 +41,10 @@ func (st *editorSession) paint(p *ui.Painter, box ui.Rect, pal theme.Palette, pr
 		first, last := st.visibleEntryRange(64)
 		hasSel := !st.sel.Empty() && !st.composing
 		selMin, selMax := st.sel.Min(), st.sel.Max()
+		selColor := pal.Selection
+		if !st.focused {
+			selColor = pal.SelectionInactive
+		}
 
 		for i := first; i < last; i++ {
 			ent := st.laid[i]
@@ -53,7 +58,7 @@ func (st *editorSession) paint(p *ui.Painter, box ui.Rect, pal theme.Palette, pr
 			if len(ent.block.scrollers) == 0 {
 				// 常规快速路径：直接绘制块级装饰与可见文本片段。
 				st.paintShapes(p, ent.block.shapes, ox, oy, blkY, box.H, 0, pal, proseFont)
-				paintFrags(p, ent.block.frags, ox, oy, blkY, box.H, 0, hasSel, selMin, selMax, pal)
+				paintFrags(p, ent.block.frags, ox, oy, blkY, box.H, 0, hasSel, selMin, selMax, selColor, st.findMatches, st.findCurrent, pal)
 				continue
 			}
 
@@ -64,9 +69,9 @@ func (st *editorSession) paint(p *ui.Painter, box ui.Rect, pal theme.Palette, pr
 					st.paintShapes(p, ent.block.shapes[sCursor:sc.shapeStart], ox, oy, blkY, box.H, 0, pal, proseFont)
 				}
 				if sc.fragStart > fCursor {
-					paintFrags(p, ent.block.frags[fCursor:sc.fragStart], ox, oy, blkY, box.H, 0, hasSel, selMin, selMax, pal)
+					paintFrags(p, ent.block.frags[fCursor:sc.fragStart], ox, oy, blkY, box.H, 0, hasSel, selMin, selMax, selColor, st.findMatches, st.findCurrent, pal)
 				}
-				st.paintTableScroller(p, ent.block, sc, ox, oy, blkY, box.H, hasSel, selMin, selMax, pal, proseFont)
+				st.paintTableScroller(p, ent.block, sc, ox, oy, blkY, box.H, hasSel, selMin, selMax, selColor, pal, proseFont)
 				sCursor = max(sCursor, sc.shapeEnd)
 				fCursor = max(fCursor, sc.fragEnd)
 			}
@@ -74,7 +79,7 @@ func (st *editorSession) paint(p *ui.Painter, box ui.Rect, pal theme.Palette, pr
 				st.paintShapes(p, ent.block.shapes[sCursor:], ox, oy, blkY, box.H, 0, pal, proseFont)
 			}
 			if fCursor < len(ent.block.frags) {
-				paintFrags(p, ent.block.frags[fCursor:], ox, oy, blkY, box.H, 0, hasSel, selMin, selMax, pal)
+				paintFrags(p, ent.block.frags[fCursor:], ox, oy, blkY, box.H, 0, hasSel, selMin, selMax, selColor, st.findMatches, st.findCurrent, pal)
 			}
 		}
 
@@ -140,18 +145,57 @@ func (st *editorSession) paintShapes(p *ui.Painter, shapes []laidShape, ox, oy, 
 	}
 }
 
-func paintFrags(p *ui.Painter, frags []laidFragment, ox, oy, blkY, boxH, scrollX float32, hasSel bool, selMin, selMax int, pal theme.Palette) {
+func paintFrags(p *ui.Painter, frags []laidFragment, ox, oy, blkY, boxH, scrollX float32, hasSel bool, selMin, selMax int, selColor s.Color, findMatches []cellaUI.FindMatch, findCur int, pal theme.Palette) {
 	for k := range frags {
 		fr := &frags[k]
 		fy := blkY + fr.y
 		if fy+fr.h < -32 || fy > boxH+32 {
 			continue
 		}
+		if len(findMatches) > 0 {
+			paintFragmentFindMatches(p, fr, ox-scrollX, oy+fy, findMatches, findCur, pal)
+		}
 		if hasSel && selMax > fr.docStart && selMin <= fr.docEnd {
-			paintFragmentSelection(p, fr, ox-scrollX, oy+fy, selMin, selMax, pal.Selection)
+			paintFragmentSelection(p, fr, ox-scrollX, oy+fy, selMin, selMax, selColor)
 		}
 		if fr.layout != nil && len(fr.spans) > 0 {
 			p.TextSpans(fr.layout, fr.spans, ox+fr.x-scrollX, oy+fy, fr.defColor)
+		}
+	}
+}
+
+func paintFragmentFindMatches(p *ui.Painter, fr *laidFragment, ox, wy float32, matches []cellaUI.FindMatch, curIdx int, pal theme.Palette) {
+	if fr.layout == nil || len(fr.layout.Runes) == 0 {
+		return
+	}
+	// 二分定位首个可能与 [fr.docStart, fr.docEnd] 相交的匹配项，大文档下保持 O(log N)。
+	lo, hi := 0, len(matches)
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if matches[mid].End <= fr.docStart {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	for i := lo; i < len(matches); i++ {
+		m := matches[i]
+		if m.Start > fr.docEnd {
+			break
+		}
+		relS := max(0, min(m.Start-fr.docStart, fr.docEnd-fr.docStart))
+		relE := max(relS, min(m.End-fr.docStart, fr.docEnd-fr.docStart))
+		r0 := byteToRuneIndex(fr.text, fr.srcMap.TextAt(relS, len(fr.text)))
+		r1 := byteToRuneIndex(fr.text, fr.srcMap.TextAt(relE, len(fr.text)))
+		if r1 <= r0 {
+			continue
+		}
+		col := pal.SearchMatch
+		if i == curIdx {
+			col = pal.SearchCurrent
+		}
+		for _, rc := range fr.layout.Selection(r0, r1) {
+			p.Fill(ui.Rect{X: ox + fr.x + rc.X, Y: wy + rc.Y, W: rc.W, H: rc.H}, col, 2)
 		}
 	}
 }
@@ -163,6 +207,7 @@ func (st *editorSession) paintTableScroller(
 	ox, oy, blkY, boxH float32,
 	hasSel bool,
 	selMin, selMax int,
+	selColor s.Color,
 	pal theme.Palette,
 	proseFont string,
 ) {
@@ -178,7 +223,7 @@ func (st *editorSession) paintTableScroller(
 	}
 	p.Clip(clipRect, 0, func() {
 		st.paintShapes(p, blk.shapes[sc.shapeStart:sc.shapeEnd], ox, oy, blkY, boxH, sx, pal, proseFont)
-		paintFrags(p, blk.frags[sc.fragStart:sc.fragEnd], ox, oy, blkY, boxH, sx, hasSel, selMin, selMax, pal)
+		paintFrags(p, blk.frags[sc.fragStart:sc.fragEnd], ox, oy, blkY, boxH, sx, hasSel, selMin, selMax, selColor, st.findMatches, st.findCurrent, pal)
 
 		// 对齐 Winc draw_table_fades：被裁切侧绘线性渐隐遮罩提示横向可滚动。
 		if leftStr := clampF32(sx/tableFadeW, 0, 1); leftStr > 0.01 {

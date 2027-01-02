@@ -265,10 +265,11 @@ type ListItem struct {
 
 // TableRow 描述 GFM 表格中的一行。
 type TableRow struct {
-	Start  int
-	End    int
-	Header bool
-	Cells  []Inline
+	Start      int
+	End        int
+	Header     bool
+	Cells      []Inline
+	CellRanges [][2]int // 与 Cells 一一对应的单元格绝对字节范围 [cStart, cEnd)
 }
 
 // FrontmatterProp 表示文档顶部 YAML Frontmatter 中提取出的单条属性（标量或单层列表）。

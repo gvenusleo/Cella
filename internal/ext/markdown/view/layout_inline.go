@@ -2,10 +2,11 @@ package view
 
 import (
 	"cmp"
+	"net/url"
 	"strings"
 
+	"cella/internal/core/ext"
 	"cella/internal/ext/markdown"
-	"cella/internal/ui/theme"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -31,7 +32,7 @@ func buildProseFragment(
 		in, gapFlag, gapOrigS, gapOrigE, gapPreS, gapPreE = revealLeafWithPreedit(env, start, end, kind)
 	}
 
-	spans := inlineToSpans(in, env.pal, env.monoFont, fontSize, defCol)
+	spans, fragLinks := inlineToSpans(env, in, start, fontSize, defCol)
 	imgObjs := prepareInlineImageObjects(env, in, spans, width, false)
 	l := env.shaper(spans, baseSt, width)
 	imgBoxes := buildInlineImageShapes(env, in, l, imgObjs, x, y)
@@ -49,6 +50,7 @@ func buildProseFragment(
 		docStart:       start,
 		docEnd:         end,
 		defColor:       defCol,
+		links:          fragLinks,
 		hasReplacedGap: gapFlag,
 		gapOrigStart:   gapOrigS,
 		gapOrigEnd:     gapOrigE,
@@ -235,18 +237,21 @@ func buildMonoLineFragment(
 	}
 }
 
-// inlineToSpans 将 markdown.Inline 转换为只含常量 style.Attr 的 []ui.Span（严格遵守 MyGo 1.0 规范与 Winc 视觉层次）。
-func inlineToSpans(in markdown.Inline, pal theme.Palette, monoFont string, baseSize float32, defCol s.Color) []ui.Span {
+// inlineToSpans 将 markdown.Inline 转换为只含常量 style.Attr 的 []ui.Span（严格遵守 MyGo 1.0 规范与 Winc 视觉层次），
+// 同时收集可交互链接片段并按索引解析状态为未解析双链与损坏本地链接挂载 DottedUnderline。
+func inlineToSpans(env *layoutEnv, in markdown.Inline, docStart int, baseSize float32, defCol s.Color) ([]ui.Span, []fragLink) {
 	if len(in.Runs) == 0 {
 		if in.Text == "" {
-			return nil
+			return nil, nil
 		}
-		return []ui.Span{{Text: in.Text, Style: s.TextColor(defCol)}}
+		return []ui.Span{{Text: in.Text, Style: s.TextColor(defCol)}}, nil
 	}
-	mono := cmp.Or(monoFont, "monospace")
+	pal := env.pal
+	mono := cmp.Or(env.monoFont, "monospace")
 	codeSize := max(12, baseSize*0.85)
 
 	spans := make([]ui.Span, 0, len(in.Runs))
+	var fragLinks []fragLink
 	for _, run := range in.Runs {
 		if run.Start >= run.End || run.End > len(in.Text) {
 			continue
@@ -255,12 +260,62 @@ func inlineToSpans(in markdown.Inline, pal theme.Palette, monoFont string, baseS
 		st := run.Style
 		var attrs []s.Attr
 
-		// 对齐 Winc：语法记号采用比例字体 + TextMuted；链接与双链常态无常驻下划线，干净克制。
+		// 对齐 Winc：语法记号采用比例字体 + TextMuted；已解析链接常态无下划线，未解析双链与断链挂独立虚线下划线。
 		switch {
 		case st&markdown.StyleSyntax != 0:
 			attrs = append(attrs, s.TextColor(pal.TextMuted))
-		case st&(markdown.StyleLink|markdown.StyleWikiLink|markdown.StyleEmbed) != 0:
-			attrs = append(attrs, s.TextColor(pal.Accent))
+		case st&(markdown.StyleLink|markdown.StyleWikiLink|markdown.StyleEmbed) != 0 && !run.Object:
+			isWiki := st&(markdown.StyleWikiLink|markdown.StyleEmbed) != 0
+			isEmbed := st&markdown.StyleEmbed != 0
+			target, anchor := run.Target, run.Anchor
+			if !isWiki {
+				target, anchor = splitLinkDestAndAnchor(run.Dest)
+				if !ext.IsExternalURL(target) {
+					if decoded, err := url.PathUnescape(target); err == nil {
+						target = decoded
+					}
+				}
+			}
+			res, resolved := resolveInlineLink(env, target, anchor, isWiki, isEmbed)
+			switch {
+			case resolved && res.UnresolvedWiki:
+				attrs = append(attrs,
+					s.TextColor(pal.LinkUnresolved),
+					s.DottedUnderline(true),
+					s.DecorationColor(pal.LinkUnresolved.Alpha(0.65)),
+				)
+			case resolved && res.BrokenLocal:
+				attrs = append(attrs,
+					s.TextColor(pal.LinkBroken),
+					s.DottedUnderline(true),
+					s.DecorationColor(pal.LinkBroken.Alpha(0.70)),
+				)
+			default:
+				attrs = append(attrs, s.TextColor(pal.Accent))
+			}
+
+			// 记录片段链接区间（合并同一链接的相邻样式 Run，支撑 ⌘+单击 与 ⌘↩ 跳转）。
+			linkDocS := docStart + in.Map.SourceAt(run.Start)
+			linkDocE := docStart + in.Map.SourceEndAt(run.End)
+			if linkDocE < linkDocS {
+				linkDocE = linkDocS
+			}
+			if n := len(fragLinks); n > 0 && fragLinks[n-1].textEnd == run.Start &&
+				fragLinks[n-1].target == target && fragLinks[n-1].anchor == anchor && fragLinks[n-1].wiki == isWiki {
+				fragLinks[n-1].textEnd = run.End
+				fragLinks[n-1].docEnd = max(fragLinks[n-1].docEnd, linkDocE)
+			} else {
+				fragLinks = append(fragLinks, fragLink{
+					textStart: run.Start,
+					textEnd:   run.End,
+					docStart:  linkDocS,
+					docEnd:    linkDocE,
+					target:    target,
+					anchor:    anchor,
+					wiki:      isWiki,
+					embed:     isEmbed,
+				})
+			}
 		case st&markdown.StyleFootnoteRef != 0:
 			attrs = append(attrs, s.TextColor(pal.Accent))
 		default:
@@ -299,7 +354,7 @@ func inlineToSpans(in markdown.Inline, pal theme.Palette, monoFont string, baseS
 		}
 		spans = append(spans, sp)
 	}
-	return spans
+	return spans, fragLinks
 }
 
 func safeSliceView(src string, start, end int) string {

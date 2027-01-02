@@ -28,8 +28,33 @@ type TabItem struct {
 	Conflict *ui.Signal[app.ConflictKind]
 }
 
+// PickerMode 区分统一 560 DIP 浮动检索卡片的三种模式。
+type PickerMode uint8
+
+const (
+	PickerModeQuickOpen PickerMode = iota
+	PickerModeSearch
+	PickerModeCommands
+)
+
+// FindMatch 表示页内查找在当前文档归一化缓冲区中的单处匹配区间（左闭右开 UTF-8 字节偏移）。
+type FindMatch struct {
+	Start int
+	End   int
+}
+
+// DocJumpTarget 描述一次从全文搜索、反链、大纲或双链触发的跨文档/页内精准定位请求。
+type DocJumpTarget struct {
+	Seq        uint64
+	PaneID     workspace.PaneID
+	DocPath    string
+	ByteOffset int    // 优先定位的源码字节偏移（或全文命中所在块起点）
+	Anchor     string // 可选标题锚点（非空时优先按标题文本/slug 定位）
+	Query      string // 全文搜索跳转词（用于在 ByteOffset 附近局部匹配精确词位）
+}
+
 // PaneProjection 保存单个叶子窗格的细粒度信号投影（以稳定 PaneID 为键），
-// 使多窗格并行展示独立标签栏、所见即所得/纯源码模式与编辑状态互不干扰。
+// 使多窗格并行展示独立标签栏、所见即所得/纯源码模式、页内查找与编辑状态互不干扰。
 type PaneProjection struct {
 	ID         workspace.PaneID
 	Tabs       *ui.Signal[[]*TabItem]
@@ -47,6 +72,23 @@ type PaneProjection struct {
 	Conflict   *ui.Signal[app.ConflictKind]
 	SaveErr    *ui.Signal[string]
 	SourceMode *ui.Signal[bool]
+	CursorByte *ui.Signal[int]
+
+	// 本窗格独立的页内查找与替换状态（⌘F / ⌥⌘F）。
+	FindOpen          *ui.Signal[bool]
+	FindReplaceOpen   *ui.Signal[bool]
+	FindQuery         *ui.Signal[string]
+	FindReplaceText   *ui.Signal[string]
+	FindCaseSensitive *ui.Signal[bool]
+	FindWholeWord     *ui.Signal[bool]
+	FindRegex         *ui.Signal[bool]
+	FindMatches       *ui.Signal[[]FindMatch]
+	FindMatchesSeq    *ui.Signal[uint64]
+	FindRegexErr      *ui.Signal[string]
+	FindCurrentIdx    *ui.Signal[int]
+	FindFocusSeq      *ui.Signal[uint64]
+	FindScrollSeq     *ui.Signal[uint64]
+	FindRestoreFocus  *ui.Signal[uint64]
 
 	EditorText     *ui.Signal[string]
 	syncedBuf      *text.Buffer
@@ -58,23 +100,38 @@ type PaneProjection struct {
 
 func newPaneProjection(id workspace.PaneID) *PaneProjection {
 	return &PaneProjection{
-		ID:         id,
-		Tabs:       ui.NewSignalFunc([]*TabItem(nil), slices.Equal),
-		tabItems:   make(map[workspace.TabID]*TabItem),
-		ActiveIdx:  ui.NewSignal(-1),
-		DocPath:    ui.NewSignal(""),
-		SessionID:  ui.NewSignal(app.SessionID(0)),
-		DocSyncSeq: ui.NewSignal(uint64(0)),
-		DocReady:   ui.NewSignal(false),
-		DocLocked:  ui.NewSignal(false),
-		DocLoadErr: ui.NewSignal(""),
-		DocKind:    ui.NewSignal(ext.DocKind("plaintext")),
-		DocDirty:   ui.NewSignal(false),
-		DocSaving:  ui.NewSignal(false),
-		Conflict:   ui.NewSignal(app.ConflictNone),
-		SaveErr:    ui.NewSignal(""),
-		SourceMode: ui.NewSignal(false),
-		EditorText: ui.NewSignal(""),
+		ID:                id,
+		Tabs:              ui.NewSignalFunc([]*TabItem(nil), slices.Equal),
+		tabItems:          make(map[workspace.TabID]*TabItem),
+		ActiveIdx:         ui.NewSignal(-1),
+		DocPath:           ui.NewSignal(""),
+		SessionID:         ui.NewSignal(app.SessionID(0)),
+		DocSyncSeq:        ui.NewSignal(uint64(0)),
+		DocReady:          ui.NewSignal(false),
+		DocLocked:         ui.NewSignal(false),
+		DocLoadErr:        ui.NewSignal(""),
+		DocKind:           ui.NewSignal(ext.DocKind("plaintext")),
+		DocDirty:          ui.NewSignal(false),
+		DocSaving:         ui.NewSignal(false),
+		Conflict:          ui.NewSignal(app.ConflictNone),
+		SaveErr:           ui.NewSignal(""),
+		SourceMode:        ui.NewSignal(false),
+		CursorByte:        ui.NewSignal(0),
+		FindOpen:          ui.NewSignal(false),
+		FindReplaceOpen:   ui.NewSignal(false),
+		FindQuery:         ui.NewSignal(""),
+		FindReplaceText:   ui.NewSignal(""),
+		FindCaseSensitive: ui.NewSignal(false),
+		FindWholeWord:     ui.NewSignal(false),
+		FindRegex:         ui.NewSignal(false),
+		FindMatches:       ui.NewSignalFunc([]FindMatch(nil), slices.Equal),
+		FindMatchesSeq:    ui.NewSignal(uint64(0)),
+		FindRegexErr:      ui.NewSignal(""),
+		FindCurrentIdx:    ui.NewSignal(0),
+		FindFocusSeq:      ui.NewSignal(uint64(0)),
+		FindScrollSeq:     ui.NewSignal(uint64(0)),
+		FindRestoreFocus:  ui.NewSignal(uint64(0)),
+		EditorText:        ui.NewSignal(""),
 	}
 }
 
@@ -93,15 +150,24 @@ type Projection struct {
 	Actions Actions
 
 	VaultOpen    *ui.Signal[bool]
+	VaultGen     *ui.Signal[uint64]
 	VaultName    *ui.Signal[string]
 	VaultRoot    *ui.Signal[string]
 	RecentVaults *ui.Signal[[]string]
 
-	SidebarOpen  *ui.Signal[bool]
-	SidebarWidth *ui.Signal[float32]
-	TreeRoots    *ui.Signal[[]*vault.Node]
-	ExpandedDirs *ui.Set[string]
-	SelectedPath *ui.Signal[string]
+	SidebarOpen    *ui.Signal[bool]
+	SidebarWidth   *ui.Signal[float32]
+	InspectorOpen  *ui.Signal[bool]
+	InspectorWidth *ui.Signal[float32]
+	InspectorTab   *ui.Signal[string]
+	TreeRoots      *ui.Signal[[]*vault.Node]
+	ExpandedDirs   *ui.Set[string]
+	SelectedPath   *ui.Signal[string]
+
+	IndexContentGen *ui.Signal[uint64]
+	IndexResolveGen *ui.Signal[uint64]
+	PendingJump     *ui.Signal[DocJumpTarget]
+	nextJumpSeq     uint64
 
 	ActivePaneID    *ui.Signal[workspace.PaneID]
 	ActiveDocPath   *ui.Signal[string]
@@ -120,12 +186,13 @@ type Projection struct {
 	AutoSave     *ui.Signal[bool]
 	AssetsDir    *ui.Signal[string]
 
-	SettingsOpen   *ui.Signal[bool]
-	SettingsTab    *ui.Signal[string]
-	SettingsQuery  *ui.Signal[string]
-	ShortcutsQuery *ui.Signal[string]
-	LastError      *ui.Signal[string]
-	RootMoved      *ui.Signal[bool]
+	SettingsOpen           *ui.Signal[bool]
+	SettingsTab            *ui.Signal[string]
+	SettingsQuery          *ui.Signal[string]
+	ShortcutsQuery         *ui.Signal[string]
+	FocusSettingsSearchSeq *ui.Signal[uint64]
+	LastError              *ui.Signal[string]
+	RootMoved              *ui.Signal[bool]
 
 	PromptOpen  *ui.Signal[bool]
 	PromptTitle *ui.Signal[string]
@@ -137,6 +204,7 @@ type Projection struct {
 	treeFilterFocusSeq *ui.Signal[uint64]
 	SidebarMoreOpen    *ui.Signal[bool]
 	PickerOpen         *ui.Signal[bool]
+	PickerMode         *ui.Signal[PickerMode]
 	PickerQuery        *ui.Signal[string]
 	VaultMenuOpen      *ui.Signal[bool]
 	RenameOpen         *ui.Signal[bool]
@@ -158,15 +226,23 @@ func NewProjection(ctrl *app.Controller, views *ViewRegistry, actions Actions) *
 		Actions: actions,
 
 		VaultOpen:    ui.NewSignal(false),
+		VaultGen:     ui.NewSignal(uint64(0)),
 		VaultName:    ui.NewSignal(""),
 		VaultRoot:    ui.NewSignal(""),
 		RecentVaults: ui.NewSignalFunc([]string(nil), slices.Equal),
 
-		SidebarOpen:  ui.NewSignal(true),
-		SidebarWidth: ui.NewSignal(workspace.SidebarDefaultWidth),
-		TreeRoots:    ui.NewSignalFunc([]*vault.Node(nil), slices.Equal),
-		ExpandedDirs: ui.NewSet[string](),
-		SelectedPath: ui.NewSignal(""),
+		SidebarOpen:    ui.NewSignal(true),
+		SidebarWidth:   ui.NewSignal(workspace.SidebarDefaultWidth),
+		InspectorOpen:  ui.NewSignal(false),
+		InspectorWidth: ui.NewSignal(workspace.InspectorDefaultWidth),
+		InspectorTab:   ui.NewSignal("outline"),
+		TreeRoots:      ui.NewSignalFunc([]*vault.Node(nil), slices.Equal),
+		ExpandedDirs:   ui.NewSet[string](),
+		SelectedPath:   ui.NewSignal(""),
+
+		IndexContentGen: ui.NewSignal(uint64(1)),
+		IndexResolveGen: ui.NewSignal(uint64(1)),
+		PendingJump:     ui.NewSignal(DocJumpTarget{}),
 
 		ActivePaneID:  ui.NewSignal(workspace.PaneID(1)),
 		ActiveDocPath: ui.NewSignal(""),
@@ -183,12 +259,13 @@ func NewProjection(ctrl *app.Controller, views *ViewRegistry, actions Actions) *
 		AutoSave:     ui.NewSignal(true),
 		AssetsDir:    ui.NewSignal("assets"),
 
-		SettingsOpen:   ui.NewSignal(false),
-		SettingsTab:    ui.NewSignal("general"),
-		SettingsQuery:  ui.NewSignal(""),
-		ShortcutsQuery: ui.NewSignal(""),
-		LastError:      ui.NewSignal(""),
-		RootMoved:      ui.NewSignal(false),
+		SettingsOpen:           ui.NewSignal(false),
+		SettingsTab:            ui.NewSignal("general"),
+		SettingsQuery:          ui.NewSignal(""),
+		ShortcutsQuery:         ui.NewSignal(""),
+		FocusSettingsSearchSeq: ui.NewSignal(uint64(0)),
+		LastError:              ui.NewSignal(""),
+		RootMoved:              ui.NewSignal(false),
 
 		PromptOpen:  ui.NewSignal(false),
 		PromptTitle: ui.NewSignal(""),
@@ -199,6 +276,7 @@ func NewProjection(ctrl *app.Controller, views *ViewRegistry, actions Actions) *
 		treeFilterFocusSeq: ui.NewSignal(uint64(0)),
 		SidebarMoreOpen:    ui.NewSignal(false),
 		PickerOpen:         ui.NewSignal(false),
+		PickerMode:         ui.NewSignal(PickerModeQuickOpen),
 		PickerQuery:        ui.NewSignal(""),
 		VaultMenuOpen:      ui.NewSignal(false),
 		RenameOpen:         ui.NewSignal(false),
@@ -213,9 +291,14 @@ func NewProjection(ctrl *app.Controller, views *ViewRegistry, actions Actions) *
 	return p
 }
 
-// HasModalOverlay 报告主窗口当前是否存在会阻塞常规文档动作的模态弹层。
+// HasBlockingDialog 报告主窗口当前是否存在确认框或文件操作输入对话框（不含可模式互切的统一检索卡片）。
+func (p *Projection) HasBlockingDialog() bool {
+	return p.PromptOpen.Peek() || p.RenameOpen.Peek() || p.NewFolderOpen.Peek()
+}
+
+// HasModalOverlay 报告主窗口当前是否存在会阻塞常规文档动作的模态弹层（含统一检索卡片）。
 func (p *Projection) HasModalOverlay() bool {
-	return p.PromptOpen.Peek() || p.RenameOpen.Peek() || p.NewFolderOpen.Peek() || p.PickerOpen.Peek()
+	return p.HasBlockingDialog() || p.PickerOpen.Peek()
 }
 
 // DismissSidebarPopups 关闭锚定在侧栏上的非模态菜单与知识库切换弹层，
@@ -233,6 +316,54 @@ func (p *Projection) OpenTreeFilter() {
 	}
 	p.TreeFilterOpen.Set(true)
 	p.treeFilterFocusSeq.Set(p.treeFilterFocusSeq.Peek() + 1)
+}
+
+// OpenPicker 以指定模式打开统一 560 DIP 浮动检索卡片（⌘P 快速打开 / ⇧⌘F 全局全文检索 / ⇧⌘P 命令面板）。
+func (p *Projection) OpenPicker(mode PickerMode) {
+	if !p.VaultOpen.Peek() {
+		return
+	}
+	p.DismissSidebarPopups()
+	p.PickerMode.Set(mode)
+	p.PickerQuery.Set("")
+	p.PickerOpen.Set(true)
+}
+
+// JumpToDoc 在指定（或当前活动）窗格打开文档，并登记精准定位请求（支持块偏移、全文词定位与标题锚点）。
+func (p *Projection) JumpToDoc(paneID workspace.PaneID, docPath string, byteOffset int, anchor, query string) {
+	if docPath == "" {
+		return
+	}
+	if paneID == 0 {
+		paneID = p.ActivePaneID.Peek()
+	}
+	p.Ctrl.Dispatch(app.OpenDocCmd{PaneID: paneID, DocPath: docPath})
+	p.nextJumpSeq++
+	p.PendingJump.Set(DocJumpTarget{
+		Seq:        p.nextJumpSeq,
+		PaneID:     paneID,
+		DocPath:    docPath,
+		ByteOffset: byteOffset,
+		Anchor:     anchor,
+		Query:      query,
+	})
+}
+
+// OpenFindInActivePane 在当前活动窗格打开或重新聚焦页内悬浮查找/替换条。
+func (p *Projection) OpenFindInActivePane(withReplace bool) {
+	if !p.VaultOpen.Peek() {
+		return
+	}
+	ap := p.ActivePane()
+	if ap == nil || ap.DocPath.Peek() == "" || !ap.DocReady.Peek() {
+		return
+	}
+	ap.FindOpen.Set(true)
+	if withReplace && !ap.DocLocked.Peek() {
+		ap.FindReplaceOpen.Set(true)
+	}
+	p.refreshPaneFindMatches(ap)
+	ap.FindFocusSeq.Set(ap.FindFocusSeq.Peek() + 1)
 }
 
 // Pane 返回指定窗格的细粒度信号投影（找不到时返回 nil）。
@@ -263,6 +394,7 @@ func (p *Projection) Sync() {
 	if gen := c.VaultGen(); gen != p.syncedVaultGen {
 		// 切换知识库时统一关闭旧库的本地弹层并重置目录展开与检索态，防止跨库误操作同名路径。
 		p.syncedVaultGen = gen
+		p.VaultGen.Set(gen)
 		p.RenameOpen.Set(false)
 		p.RenameOldPath.Set("")
 		p.RenameDraft.Set("")
@@ -272,7 +404,9 @@ func (p *Projection) Sync() {
 		p.VaultMenuOpen.Set(false)
 		p.SidebarMoreOpen.Set(false)
 		p.PickerOpen.Set(false)
+		p.PickerMode.Set(PickerModeQuickOpen)
 		p.PickerQuery.Set("")
+		p.PendingJump.Set(DocJumpTarget{})
 		p.TreeFilterOpen.Set(false)
 		p.TreeFilterQuery.Set("")
 		p.ExpandedDirs.Clear()
@@ -288,7 +422,12 @@ func (p *Projection) Sync() {
 	st := c.State()
 	p.SidebarOpen.Set(st.SidebarOpen)
 	p.SidebarWidth.Set(st.SidebarWidth)
+	p.InspectorOpen.Set(st.InspectorOpen)
+	p.InspectorWidth.Set(st.InspectorWidth)
+	p.InspectorTab.Set(st.InspectorTab)
 	p.TreeRoots.Set(c.Tree())
+	p.IndexContentGen.Set(c.IndexContentGen())
+	p.IndexResolveGen.Set(c.IndexResolveGen())
 
 	cfg := c.Config()
 	p.ThemeMode.Set(cfg.Appearance.Theme)
@@ -323,7 +462,10 @@ func (p *Projection) Sync() {
 			pp = newPaneProjection(leaf.ID)
 			p.panesByID[leaf.ID] = pp
 		}
-		syncPaneProjection(pp, leaf, c)
+		docChanged := syncPaneProjection(pp, leaf, c)
+		if docChanged && pp.FindOpen.Peek() {
+			p.refreshPaneFindMatches(pp)
+		}
 		paneList = append(paneList, pp)
 	}
 	maps.DeleteFunc(p.panesByID, func(id workspace.PaneID, _ *PaneProjection) bool {
@@ -353,11 +495,12 @@ func (p *Projection) Sync() {
 	}
 }
 
-func syncPaneProjection(pp *PaneProjection, leaf *workspace.LeafPane, c *app.Controller) {
+func syncPaneProjection(pp *PaneProjection, leaf *workspace.LeafPane, c *app.Controller) bool {
 	tabs := syncTabItemsInto(pp.tabItems, leaf.Tabs, c)
 	pp.Tabs.Set(tabs)
 	pp.ActiveIdx.Set(leaf.Active)
 
+	prevPath := pp.DocPath.Peek()
 	activePath := ""
 	var viewMode workspace.ViewMode
 	if active := leaf.ActiveTab(); active != nil {
@@ -365,6 +508,7 @@ func syncPaneProjection(pp *PaneProjection, leaf *workspace.LeafPane, c *app.Con
 		viewMode = active.ViewMode
 	}
 	pp.DocPath.Set(activePath)
+	docChanged := prevPath != activePath
 
 	sess := c.Session(activePath)
 	if sess != nil && sess.Buf != nil {
@@ -387,6 +531,7 @@ func syncPaneProjection(pp *PaneProjection, leaf *workspace.LeafPane, c *app.Con
 			pp.syncedKind != sess.Kind ||
 			(!isMarkdown && pp.syncedPlainSeq != sess.PlainTextSyncSeq)
 		if needSync {
+			docChanged = true
 			pp.syncedBuf = sess.Buf
 			pp.syncedRev = rev
 			pp.syncedTxSeq = sess.LastTxSeq
@@ -401,31 +546,41 @@ func syncPaneProjection(pp *PaneProjection, leaf *workspace.LeafPane, c *app.Con
 			}
 			pp.DocSyncSeq.Set(pp.DocSyncSeq.Peek() + 1)
 		}
-	} else {
-		pp.SessionID.Set(0)
-		pp.DocReady.Set(false)
-		pp.DocLocked.Set(false)
-		if activePath != "" {
-			pp.DocLoadErr.Set(c.LoadError(activePath))
-		} else {
-			pp.DocLoadErr.Set("")
-		}
-		pp.DocKind.Set(ext.DocKind("plaintext"))
-		pp.DocDirty.Set(false)
-		pp.DocSaving.Set(false)
-		pp.Conflict.Set(app.ConflictNone)
-		pp.SaveErr.Set("")
-		pp.SourceMode.Set(false)
-		if pp.syncedBuf != nil || pp.EditorText.Peek() != "" {
-			pp.syncedBuf = nil
-			pp.syncedRev = 0
-			pp.syncedTxSeq = 0
-			pp.syncedKind = ""
-			pp.syncedPlainSeq = 0
-			pp.EditorText.Set("")
-			pp.DocSyncSeq.Set(pp.DocSyncSeq.Peek() + 1)
-		}
+		return docChanged
 	}
+
+	pp.SessionID.Set(0)
+	pp.DocReady.Set(false)
+	pp.DocLocked.Set(false)
+	if activePath != "" {
+		pp.DocLoadErr.Set(c.LoadError(activePath))
+	} else {
+		pp.DocLoadErr.Set("")
+	}
+	pp.DocKind.Set(ext.DocKind("plaintext"))
+	pp.DocDirty.Set(false)
+	pp.DocSaving.Set(false)
+	pp.Conflict.Set(app.ConflictNone)
+	pp.SaveErr.Set("")
+	pp.SourceMode.Set(false)
+	if pp.FindOpen.Peek() {
+		pp.FindOpen.Set(false)
+		pp.FindMatches.Set(nil)
+		pp.FindMatchesSeq.Set(pp.FindMatchesSeq.Peek() + 1)
+		pp.FindRegexErr.Set("")
+		pp.FindCurrentIdx.Set(0)
+	}
+	if pp.syncedBuf != nil || pp.EditorText.Peek() != "" {
+		docChanged = true
+		pp.syncedBuf = nil
+		pp.syncedRev = 0
+		pp.syncedTxSeq = 0
+		pp.syncedKind = ""
+		pp.syncedPlainSeq = 0
+		pp.EditorText.Set("")
+		pp.DocSyncSeq.Set(pp.DocSyncSeq.Peek() + 1)
+	}
+	return docChanged
 }
 
 func workspaceLayoutSig(ws *workspace.Workspace) uint64 {

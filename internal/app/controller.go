@@ -15,6 +15,7 @@ import (
 
 	"cella/internal/core/config"
 	"cella/internal/core/ext"
+	"cella/internal/core/index"
 	"cella/internal/core/text"
 	"cella/internal/core/vault"
 	"cella/internal/core/workspace"
@@ -45,9 +46,10 @@ type Host interface {
 
 // Options 配置 Controller 的持久化路径、时间与可选测试钩子。
 type Options struct {
-	RegistryPath  string
-	AutoSaveDelay time.Duration
-	AfterFunc     func(d time.Duration, fn func()) (stop func())
+	RegistryPath      string
+	AutoSaveDelay     time.Duration
+	OverlayIndexDelay time.Duration
+	AfterFunc         func(d time.Duration, fn func()) (stop func())
 	// SaveFunc 允许测试拦截后台写盘以构造确定性的并发时序；为空时默认调用 Vault.SaveText。
 	SaveFunc func(v *vault.Vault, docPath string, data []byte, expected *vault.FileStamp) (vault.FileStamp, error)
 }
@@ -73,29 +75,47 @@ type PendingPrompt struct {
 }
 
 type pendingAction struct {
-	kind       PendingKind
-	paneID     workspace.PaneID
-	tabIDs     []workspace.TabID
-	targetDir  string
-	oldPath    string
-	newPath    string
-	waitDocs   map[SessionID]bool
-	prompting  bool
-	promptInfo PendingPrompt
+	kind        PendingKind
+	paneID      workspace.PaneID
+	tabIDs      []workspace.TabID
+	targetDir   string
+	oldPath     string
+	newPath     string
+	waitDocs    map[SessionID]bool
+	waitFileOps bool
+	prompting   bool
+	promptInfo  PendingPrompt
 }
 
 type vaultScope struct {
-	gen         uint64
-	v           *vault.Vault
-	ctx         context.Context
-	cancel      context.CancelFunc
-	wg          *sync.WaitGroup // 追踪全部短时后台读写/扫描任务
-	watchWG     *sync.WaitGroup // 追踪常驻文件监听协程，仅在关闭 Vault 取消 ctx 后回收
-	assetSem    chan struct{}   // 限制后台附件并发读盘数量，防多图冷打开触发 EMFILE 句柄耗尽
-	stateSaving bool            // 单飞串行写 .cella/state.json，避免高频拖拽乱序覆写
-	stateDirty  bool
-	stateSeq    atomic.Uint64 // 单调序号，确保同步/异步写盘间绝不出现旧快照覆盖新状态
-	stateMu     sync.Mutex
+	gen                  uint64
+	v                    *vault.Vault
+	ctx                  context.Context
+	cancel               context.CancelFunc
+	wg                   *sync.WaitGroup // 追踪全部短时后台读写/扫描任务
+	watchWG              *sync.WaitGroup // 追踪常驻文件监听协程，仅在关闭 Vault 取消 ctx 后回收
+	assetSem             chan struct{}   // 限制后台附件并发读盘数量，防多图冷打开触发 EMFILE 句柄耗尽
+	stateSaving          bool            // 单飞串行写 .cella/state.json，避免高频拖拽乱序覆写
+	stateDirty           bool
+	stateSeq             atomic.Uint64 // 单调序号，确保同步/异步写盘间绝不出现旧快照覆盖新状态
+	stateMu              sync.Mutex
+	indexSaving          bool // 单飞串行写 .cella/index.bin，避免并发快照乱序覆写
+	indexDirty           bool
+	indexSeq             atomic.Uint64
+	indexMu              sync.Mutex
+	indexDebounceToken   uint64
+	indexDebounceStopper func()
+}
+
+func (sc *vaultScope) stopIndexSnapshotTimer() {
+	if sc == nil {
+		return
+	}
+	sc.indexDebounceToken++
+	if sc.indexDebounceStopper != nil {
+		sc.indexDebounceStopper()
+		sc.indexDebounceStopper = nil
+	}
 }
 
 // Controller 是 Cella 应用层的纯 Go 单一真相源，所有方法均在主线程调用。
@@ -112,17 +132,26 @@ type Controller struct {
 	state    config.VaultState
 	ws       *workspace.Workspace
 	extReg   *ext.Registry
+	idx      *index.Index
 
-	scanSeq        uint64
-	tree           []*vault.Node
-	assetChangeSeq uint64
-	assetChanges   []assetChangeEntry
-	sessions       map[string]*DocSession
-	byID           map[SessionID]*DocSession
-	nextSess       SessionID
-	loading        map[string]bool
-	loadErrs       map[string]string
-	rootMoved      bool
+	scanSeq                 uint64
+	indexEpoch              uint64
+	indexScanSeq            uint64
+	appliedIndexSeq         uint64
+	diskExtractSeq          map[string]uint64
+	snapshotNeedsSave       bool
+	tree                    []*vault.Node
+	assetChangeSeq          uint64
+	assetChanges            []assetChangeEntry
+	sessions                map[string]*DocSession
+	byID                    map[SessionID]*DocSession
+	nextSess                SessionID
+	loading                 map[string]bool
+	loadErrs                map[string]string
+	fileOpInFlight          bool
+	rewritingPaths          map[string]int
+	pendingOpenAfterRewrite map[string]workspace.PaneID
+	rootMoved               bool
 
 	settingsOpen bool
 	settingsTab  string
@@ -158,20 +187,24 @@ func NewController(host Host, opts Options) *Controller {
 	}
 
 	c := &Controller{
-		host:         host,
-		opts:         opts,
-		registryPath: regPath,
-		registry:     reg,
-		cfg:          config.DefaultVaultConfig(),
-		state:        config.DefaultVaultState(),
-		ws:           workspace.New(),
-		extReg:       ext.NewRegistry(),
-		sessions:     make(map[string]*DocSession),
-		byID:         make(map[SessionID]*DocSession),
-		loading:      make(map[string]bool),
-		loadErrs:     make(map[string]string),
-		settingsTab:  "general",
-		committers:   make(map[uint64]func()),
+		host:                    host,
+		opts:                    opts,
+		registryPath:            regPath,
+		registry:                reg,
+		cfg:                     config.DefaultVaultConfig(),
+		state:                   config.DefaultVaultState(),
+		ws:                      workspace.New(),
+		extReg:                  ext.NewRegistry(),
+		idx:                     index.New(),
+		diskExtractSeq:          make(map[string]uint64),
+		sessions:                make(map[string]*DocSession),
+		byID:                    make(map[SessionID]*DocSession),
+		loading:                 make(map[string]bool),
+		loadErrs:                make(map[string]string),
+		rewritingPaths:          make(map[string]int),
+		pendingOpenAfterRewrite: make(map[string]workspace.PaneID),
+		settingsTab:             "general",
+		committers:              make(map[uint64]func()),
 	}
 	return c
 }
@@ -246,10 +279,31 @@ func (c *Controller) Dispatch(cmd Command) {
 			c.saveVaultStateAsync()
 			c.notify()
 		}
+	case ToggleInspectorCmd:
+		c.state.InspectorOpen = !c.state.InspectorOpen
+		c.saveVaultStateAsync()
+		c.notify()
+	case SetInspectorWidthCmd:
+		if m.Width >= workspace.InspectorMinWidth && m.Width <= workspace.InspectorMaxWidth {
+			c.state.InspectorWidth = m.Width
+			c.saveVaultStateAsync()
+			c.notify()
+		}
+	case SetInspectorTabCmd:
+		switch m.Tab {
+		case "outline", "backlinks", "info":
+			if c.state.InspectorTab != m.Tab {
+				c.state.InspectorTab = m.Tab
+				c.saveVaultStateAsync()
+				c.notify()
+			}
+		}
+	case RebuildIndexCmd:
+		c.rebuildIndex()
 	case OpenDocCmd:
 		c.openDoc(m.PaneID, m.DocPath)
 	case CreateDocCmd:
-		c.createDoc(m.DocPath, m.Initial)
+		c.createDoc(m.PaneID, m.DocPath, m.Initial, m.OpenIfExists)
 	case CreateFolderCmd:
 		c.createFolder(m.DirPath)
 	case RenameOrMoveCmd:
@@ -304,6 +358,8 @@ func (c *Controller) Dispatch(cmd Command) {
 		c.editDocText(m.DocPath, m.NewText)
 	case ApplyDocChangesCmd:
 		c.applyDocChanges(m)
+	case ReplaceDocMatchesCmd:
+		c.replaceDocMatches(m)
 	case PasteImageCmd:
 		c.pasteImage(m)
 	case UndoDocCmd:
@@ -399,6 +455,7 @@ func (c *Controller) Apply(ev Event) {
 			return
 		}
 		c.tree = e.Nodes
+		c.onScanResultForIndex(e.Nodes)
 		c.notify()
 
 	case DocLoadedEvent:
@@ -458,6 +515,33 @@ func (c *Controller) Apply(ev Event) {
 
 	case ImagePastedEvent:
 		c.applyImagePasted(e)
+
+	case IndexBatchEvent:
+		c.applyIndexBatch(e)
+
+	case IndexDiskDocEvent:
+		c.applyIndexDiskDoc(e)
+
+	case OverlayIndexTickEvent:
+		c.applyOverlayIndexTick(e)
+
+	case OverlayIndexedEvent:
+		c.applyOverlayIndexed(e)
+
+	case IndexSnapshotTickEvent:
+		c.applyIndexSnapshotTick(e)
+
+	case IndexSnapshotSavedEvent:
+		if e.VaultGen != c.vaultGen || c.scope == nil {
+			return
+		}
+		c.scope.indexSaving = false
+		if c.scope.indexDirty {
+			c.saveIndexSnapshotAsync()
+		}
+
+	case LinkRewriteBatchDoneEvent:
+		c.applyLinkRewriteBatchDone(e)
 	}
 }
 
@@ -487,11 +571,21 @@ func (c *Controller) requestCloseOrQuit(kind PendingKind, sessionEnding bool) bo
 		c.notify()
 		return false
 	}
+	if c.fileOpInFlight || len(c.rewritingPaths) > 0 {
+		c.pending = &pendingAction{
+			kind:        kind,
+			waitFileOps: true,
+		}
+		c.toast("正在完成文件操作或引用更新，完成后将继续")
+		c.notify()
+		return false
+	}
 
 	c.commitActiveInput()
 	dirty := c.dirtyOrSavingSessions(nil)
 	if len(dirty) == 0 {
 		c.persistVaultStateSync()
+		c.persistIndexSnapshotSync()
 		c.closeCurrentVault()
 		c.closingNow = true
 		return true
@@ -622,6 +716,16 @@ func (c *Controller) requestSwitchVault(dir string) {
 		c.notify()
 		return
 	}
+	if c.fileOpInFlight || len(c.rewritingPaths) > 0 {
+		c.pending = &pendingAction{
+			kind:        PendingSwitchVault,
+			targetDir:   dir,
+			waitFileOps: true,
+		}
+		c.toast("正在完成文件操作或引用更新，完成后将切换知识库")
+		c.notify()
+		return
+	}
 	c.commitActiveInput()
 	dirty := c.dirtyOrSavingSessions(nil)
 	if len(dirty) == 0 {
@@ -649,6 +753,7 @@ func (c *Controller) openVaultImmediate(dir string) error {
 
 	// 保存并关闭旧 Vault（后台异步回收旧句柄，避免阻塞主线程）。
 	c.persistVaultStateSync()
+	c.persistIndexSnapshotSync()
 	c.closeCurrentVault()
 
 	cfg, _ := config.LoadVaultConfig(v)
@@ -671,6 +776,13 @@ func (c *Controller) openVaultImmediate(dir string) error {
 	c.lastError = ""
 	c.pending = nil
 	c.tree = nil
+	c.idx = index.New()
+	c.indexEpoch = 0
+	c.indexScanSeq = 0
+	c.appliedIndexSeq = 0
+	c.diskExtractSeq = make(map[string]uint64)
+	loadedSnap, _ := c.idx.LoadSnapshot(v)
+	c.snapshotNeedsSave = !loadedSnap
 	c.assetChangeSeq = 0
 	clear(c.assetChanges)
 	c.assetChanges = nil
@@ -678,6 +790,9 @@ func (c *Controller) openVaultImmediate(dir string) error {
 	c.byID = make(map[SessionID]*DocSession)
 	c.loading = make(map[string]bool)
 	c.loadErrs = make(map[string]string)
+	c.fileOpInFlight = false
+	c.rewritingPaths = make(map[string]int)
+	c.pendingOpenAfterRewrite = make(map[string]workspace.PaneID)
 
 	c.ws = workspace.Restore(st.PaneTree, st.ActivePaneID, v.Exists)
 
@@ -703,10 +818,12 @@ func (c *Controller) openVaultImmediate(dir string) error {
 func (c *Controller) closeCurrentVault() {
 	for _, s := range c.sessions {
 		s.stopAutoSave()
+		s.stopOverlayIndex()
 	}
 	if c.scope == nil {
 		return
 	}
+	c.scope.stopIndexSnapshotTimer()
 	old := c.scope
 	c.scope = nil
 	old.cancel()
@@ -885,7 +1002,15 @@ func (c *Controller) openDoc(paneID workspace.PaneID, docPath string) {
 }
 
 func (c *Controller) ensureSessionLoaded(paneID workspace.PaneID, docPath string) {
-	if c.scope == nil || c.sessions[docPath] != nil || c.loading[docPath] {
+	if c.scope == nil || docPath == "" {
+		return
+	}
+	if c.rewritingPaths[docPath] > 0 {
+		// 该文档正在后台执行重命名后的引用改写，延后到落盘收口后再打开，避免磁盘与会话分叉。
+		c.pendingOpenAfterRewrite[docPath] = paneID
+		return
+	}
+	if c.sessions[docPath] != nil || c.loading[docPath] {
 		return
 	}
 	delete(c.loadErrs, docPath)
@@ -893,13 +1018,20 @@ func (c *Controller) ensureSessionLoaded(paneID workspace.PaneID, docPath string
 	scope := c.scope
 	scope.wg.Go(func() {
 		content, stamp, err := scope.v.ReadText(docPath)
+		var loadedDoc *ext.ExtractedDoc
+		if err == nil {
+			if extracted, ok := c.extractTextForIndex(docPath, content); ok {
+				loadedDoc = &extracted
+			}
+		}
 		c.postEvent(DocLoadedEvent{
-			VaultGen: scope.gen,
-			PaneID:   paneID,
-			DocPath:  docPath,
-			Text:     content,
-			Stamp:    stamp,
-			Err:      err,
+			VaultGen:  scope.gen,
+			PaneID:    paneID,
+			DocPath:   docPath,
+			Text:      content,
+			Stamp:     stamp,
+			LoadedDoc: loadedDoc,
+			Err:       err,
 		})
 	})
 }
@@ -930,6 +1062,8 @@ func (c *Controller) applyDocLoaded(e DocLoadedEvent) {
 		stampCopy := e.Stamp
 		s.Buf = text.NewBuffer(e.Text)
 		s.ReloadGen++
+		s.checkSeq++
+		s.overlayIndexedRev = 0
 		s.History = text.NewHistory()
 		s.SavedRev = s.Buf.Revision()
 		s.Stamp = &stampCopy
@@ -941,10 +1075,32 @@ func (c *Controller) applyDocLoaded(e DocLoadedEvent) {
 		s.Composing = false
 		s.clearTxLog()
 		s.stopAutoSave()
+		s.stopOverlayIndex()
+		if c.idx != nil {
+			c.idx.ClearOverlayDoc(s.DocPath)
+			if e.LoadedDoc != nil {
+				c.diskExtractSeq[s.DocPath]++
+				c.idx.UpsertDiskDoc(index.FileEntry{
+					Path:            s.DocPath,
+					Size:            e.Stamp.Size,
+					ModTimeUnixNano: e.Stamp.ModTime.UnixNano(),
+					SHA256:          e.Stamp.SHA256,
+				}, *e.LoadedDoc)
+			}
+		}
 		c.notify()
 		return
 	}
 
+	if c.rewritingPaths[e.DocPath] > 0 {
+		if c.countTabsForDoc(e.DocPath) > 0 {
+			c.pendingOpenAfterRewrite[e.DocPath] = e.PaneID
+		}
+		return
+	}
+	if c.countTabsForDoc(e.DocPath) == 0 {
+		return
+	}
 	if c.sessions[e.DocPath] != nil {
 		return
 	}
@@ -967,15 +1123,26 @@ func (c *Controller) applyDocLoaded(e DocLoadedEvent) {
 	}
 	c.sessions[e.DocPath] = sess
 	c.byID[sess.ID] = sess
+	if c.idx != nil && e.LoadedDoc != nil {
+		c.diskExtractSeq[e.DocPath]++
+		c.idx.UpsertDiskDoc(index.FileEntry{
+			Path:            e.DocPath,
+			Size:            e.Stamp.Size,
+			ModTimeUnixNano: e.Stamp.ModTime.UnixNano(),
+			SHA256:          e.Stamp.SHA256,
+		}, *e.LoadedDoc)
+	}
 	c.notify()
 }
 
-func (c *Controller) finishDocMutation(s *DocSession, origin workspace.PaneID, tx text.Transaction, recordTx bool) {
+func (c *Controller) finishDocMutation(s *DocSession, origin workspace.PaneID, tx text.Transaction, recordTx, mapAllPanes bool) {
+	s.checkSeq++
 	if recordTx {
-		s.recordTx(origin, tx)
+		s.recordTx(origin, tx, mapAllPanes)
 	} else {
 		s.clearTxLog()
 	}
+	c.scheduleOverlayIndex(s)
 	if c.cfg.Editor.AutoSave && !s.Saving && s.Conflict == ConflictNone && !s.Composing {
 		c.scheduleAutoSave(s, c.opts.AutoSaveDelay)
 	}
@@ -1015,7 +1182,7 @@ func (c *Controller) editDocText(docPath, newText string) {
 	if s.History != nil && (s.History.CanUndo() || s.History.CanRedo()) {
 		s.History = text.NewHistory()
 	}
-	c.finishDocMutation(s, 0, tx, false)
+	c.finishDocMutation(s, 0, tx, false, false)
 }
 
 func (c *Controller) applyDocChanges(cmd ApplyDocChangesCmd) {
@@ -1040,7 +1207,41 @@ func (c *Controller) applyDocChanges(cmd ApplyDocChangesCmd) {
 	} else {
 		s.History.Push(tx)
 	}
-	c.finishDocMutation(s, cmd.OriginPaneID, tx, true)
+	c.finishDocMutation(s, cmd.OriginPaneID, tx, true, false)
+}
+
+func (c *Controller) replaceDocMatches(cmd ReplaceDocMatchesCmd) {
+	docPath := cmd.DocPath
+	if docPath == "" {
+		docPath = c.ActiveDocPath()
+	}
+	s := c.sessions[docPath]
+	if s == nil || s.Buf == nil || len(cmd.Changes) == 0 {
+		return
+	}
+	if s.FileOpLocked {
+		c.notify()
+		return
+	}
+	beforeRev := s.Buf.Revision()
+	c.commitActiveInput()
+	if s.Composing || s.Buf.Revision() != beforeRev {
+		return
+	}
+	tx, err := text.ApplyChanges(s.Buf, cmd.Changes, cmd.BeforeSel, cmd.AfterSel, text.MergeNone, time.Now())
+	if err != nil || len(tx.Changes) == 0 {
+		return
+	}
+	if _, _, isExt := c.extReg.SessionFactoryForPath(s.DocPath); isExt {
+		s.History.Push(tx)
+		c.finishDocMutation(s, cmd.OriginPaneID, tx, true, false)
+		return
+	}
+	if s.History != nil && (s.History.CanUndo() || s.History.CanRedo()) {
+		s.History = text.NewHistory()
+	}
+	s.PlainTextSyncSeq++
+	c.finishDocMutation(s, 0, tx, false, false)
 }
 
 func (c *Controller) undoDoc(origin workspace.PaneID, docPath string) {
@@ -1055,7 +1256,7 @@ func (c *Controller) undoDoc(origin workspace.PaneID, docPath string) {
 	if !ok {
 		return
 	}
-	c.finishDocMutation(s, origin, tx, true)
+	c.finishDocMutation(s, origin, tx, true, false)
 }
 
 func (c *Controller) redoDoc(origin workspace.PaneID, docPath string) {
@@ -1070,7 +1271,7 @@ func (c *Controller) redoDoc(origin workspace.PaneID, docPath string) {
 	if !ok {
 		return
 	}
-	c.finishDocMutation(s, origin, tx, true)
+	c.finishDocMutation(s, origin, tx, true, false)
 }
 
 func (c *Controller) setDocComposing(docPath string, composing bool) {
@@ -1121,7 +1322,7 @@ func minimalTextDiff(cur, next string) (start, oldEnd int, insert string) {
 	return start, oldEnd, next[start:newEnd]
 }
 
-func (c *Controller) createDoc(docPath, initial string) {
+func (c *Controller) createDoc(paneID workspace.PaneID, docPath, initial string, openIfExists bool) {
 	if !c.ensureRootValid() {
 		return
 	}
@@ -1134,10 +1335,12 @@ func (c *Controller) createDoc(docPath, initial string) {
 	scope.wg.Go(func() {
 		_, err := scope.v.CreateFile(cleaned, []byte(initial))
 		c.postEvent(FileOpResultEvent{
-			VaultGen: scope.gen,
-			Op:       FileOpCreateDoc,
-			NewPath:  cleaned,
-			Err:      err,
+			VaultGen:     scope.gen,
+			Op:           FileOpCreateDoc,
+			PaneID:       paneID,
+			OpenIfExists: openIfExists,
+			NewPath:      cleaned,
+			Err:          err,
 		})
 	})
 }
@@ -1167,7 +1370,7 @@ func (c *Controller) requestRenameOrMove(oldPath, newPath string) {
 	if !c.ensureRootValid() {
 		return
 	}
-	if c.pending != nil {
+	if c.pending != nil || c.fileOpInFlight || len(c.rewritingPaths) > 0 {
 		c.toast("请先完成或取消当前待确认操作")
 		return
 	}
@@ -1221,16 +1424,41 @@ func (c *Controller) executeRenameOrMove(oldClean, newClean string) {
 		c.setError(fmt.Sprintf("无法重命名：目标路径与已打开文档 %s 冲突，请先处理或关闭该文档", conflictPath))
 		return
 	}
+	// 严格在磁盘移动前刷新在途覆盖层并冻结旧路径映射、解析快照与已打开会话版本，防止移动后同名错绑或编辑失步。
+	c.flushPendingOverlaysForRewrite()
+	var (
+		plan            *index.RenameRewritePlan
+		preMoveResolver *index.Index
+	)
+	if c.idx != nil {
+		p := c.idx.PlanRenameRewrite(oldClean, newClean)
+		plan = &p
+		preMoveResolver = c.idx.SnapshotResolver()
+	}
+	openRevs := make(map[string]openRevSnapshot, len(c.sessions))
+	for p, s := range c.sessions {
+		if s != nil && s.Buf != nil {
+			openRevs[p] = openRevSnapshot{
+				SessionID: s.ID,
+				ReloadGen: s.ReloadGen,
+				Revision:  s.Buf.Revision(),
+			}
+		}
+	}
+	c.fileOpInFlight = true
 	c.setPrefixFileOpLocked(oldClean, true)
 	scope := c.scope
 	scope.wg.Go(func() {
 		err := scope.v.Move(oldClean, newClean)
 		c.postEvent(FileOpResultEvent{
-			VaultGen: scope.gen,
-			Op:       FileOpRenameMove,
-			OldPath:  oldClean,
-			NewPath:  newClean,
-			Err:      err,
+			VaultGen:        scope.gen,
+			Op:              FileOpRenameMove,
+			OldPath:         oldClean,
+			NewPath:         newClean,
+			RewritePlan:     plan,
+			PreMoveResolver: preMoveResolver,
+			OpenRevs:        openRevs,
+			Err:             err,
 		})
 	})
 }
@@ -1239,7 +1467,7 @@ func (c *Controller) requestTrashDoc(docPath string) {
 	if !c.ensureRootValid() || c.host == nil {
 		return
 	}
-	if c.pending != nil {
+	if c.pending != nil || c.fileOpInFlight || len(c.rewritingPaths) > 0 {
 		c.toast("请先完成或取消当前待确认操作")
 		return
 	}
@@ -1279,6 +1507,7 @@ func (c *Controller) executeTrash(cleaned string) {
 		c.setError(fmt.Sprintf("无法定位路径：%v", err))
 		return
 	}
+	c.fileOpInFlight = true
 	c.setPrefixFileOpLocked(cleaned, true)
 	scope.wg.Go(func() {
 		// 调用系统废纸篓前紧邻二次校验根目录身份，防止外部替换目录后误删新目录同名文件。
@@ -1325,18 +1554,26 @@ func (c *Controller) applyFileOpResult(e FileOpResultEvent) {
 		return
 	}
 	if e.Op == FileOpRenameMove || e.Op == FileOpTrash {
+		c.fileOpInFlight = false
 		c.setPrefixFileOpLocked(e.OldPath, false)
 	}
 	if e.Err != nil {
+		if e.Op == FileOpCreateDoc && e.OpenIfExists && errors.Is(e.Err, vault.ErrExists) {
+			delete(c.loadErrs, e.NewPath)
+			c.openDoc(e.PaneID, e.NewPath)
+			return
+		}
 		if errors.Is(e.Err, vault.ErrVaultMoved) {
 			c.rootMoved = true
 			c.setError("知识库目录已被外部移动或替换，操作已中止")
+			c.resumePendingAfterFileOps()
 			return
 		}
 		if e.Op == FileOpRenameMove || e.Op == FileOpTrash {
 			c.reconcilePrefix(e.OldPath, false)
 		}
 		c.setError(fmt.Sprintf("文件操作失败：%v", e.Err))
+		c.resumePendingAfterFileOps()
 		return
 	}
 	switch e.Op {
@@ -1344,18 +1581,27 @@ func (c *Controller) applyFileOpResult(e FileOpResultEvent) {
 		delete(c.loadErrs, e.NewPath)
 		c.recordAssetChange(e.NewPath)
 		c.triggerScan()
-		c.openDoc(0, e.NewPath)
+		c.openDoc(e.PaneID, e.NewPath)
 	case FileOpCreateFolder:
 		c.triggerScan()
 	case FileOpRenameMove:
 		c.recordAssetChange(e.OldPath, e.NewPath)
+		if c.idx != nil {
+			c.idx.ApplyPathMove(e.OldPath, e.NewPath)
+		}
 		c.remapSessionPaths(e.OldPath, e.NewPath)
 		c.ws.RenameDocPath(e.OldPath, e.NewPath)
-		// 目录或文件移动成功落盘后，监听事件可能以新路径或目录级事件提前到达而未命中旧路径会话，
-		// 统一对本次迁移后的已打开会话补做一次异步磁盘核验（无真实改写时由 SHA256 静默抑制）。
+		// 先应用引用改写计划（避免改写与核验并发竞争），再对迁移后的已打开会话补做异步磁盘核验。
+		c.applyRenameRewritePlan(e.RewritePlan, e.PreMoveResolver, e.OpenRevs)
 		c.reconcilePrefix(e.NewPath, true)
+		for _, leaf := range c.ws.Leaves() {
+			if tab := leaf.ActiveTab(); tab != nil {
+				c.ensureSessionLoaded(leaf.ID, tab.DocPath)
+			}
+		}
 		c.saveVaultStateAsync()
 		c.triggerScan()
+		c.resumePendingAfterFileOps()
 		c.notify()
 	case FileOpTrash:
 		c.recordAssetChange(e.OldPath)
@@ -1363,7 +1609,31 @@ func (c *Controller) applyFileOpResult(e FileOpResultEvent) {
 		c.toast("已移至废纸篓")
 		c.saveVaultStateAsync()
 		c.triggerScan()
+		c.resumePendingAfterFileOps()
 		c.notify()
+	}
+}
+
+func (c *Controller) resumePendingAfterFileOps() {
+	if c.pending == nil || !c.pending.waitFileOps {
+		return
+	}
+	if c.fileOpInFlight || len(c.rewritingPaths) > 0 {
+		return
+	}
+	act := c.pending
+	c.pending = nil
+	switch act.kind {
+	case PendingCloseWindow:
+		if c.requestCloseOrQuit(PendingCloseWindow, false) && c.host != nil {
+			c.host.OnCloseReady(false)
+		}
+	case PendingQuitApp:
+		if c.requestCloseOrQuit(PendingQuitApp, false) && c.host != nil {
+			c.host.OnCloseReady(true)
+		}
+	case PendingSwitchVault:
+		c.requestSwitchVault(act.targetDir)
 	}
 }
 
@@ -1470,13 +1740,22 @@ func (c *Controller) closeSessionsWithPrefix(target string) {
 	for k, s := range c.sessions {
 		if pathMatchesPrefix(k, target) {
 			s.stopAutoSave()
+			s.stopOverlayIndex()
 			delete(c.byID, s.ID)
 			delete(c.sessions, k)
+			if c.idx != nil {
+				c.idx.ClearOverlayDoc(k)
+			}
 		}
 	}
 	for k := range c.loadErrs {
 		if pathMatchesPrefix(k, target) {
 			delete(c.loadErrs, k)
+		}
+	}
+	for k := range c.pendingOpenAfterRewrite {
+		if pathMatchesPrefix(k, target) {
+			delete(c.pendingOpenAfterRewrite, k)
 		}
 	}
 	for _, leaf := range c.ws.Leaves() {

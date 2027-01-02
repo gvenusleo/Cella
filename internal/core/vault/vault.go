@@ -194,6 +194,36 @@ func (v *Vault) WriteMetaFile(name string, data []byte) error {
 	return v.writeAtomicInRoot(rel, data, 0o644)
 }
 
+// RemoveMetaFile 经由 *os.Root 句柄安全删除 .cella/<name>（如清理损坏的派生索引快照），
+// 拒绝删除目录或符号链接，文件不存在时幂等返回 nil。
+func (v *Vault) RemoveMetaFile(name string) error {
+	if !isSafeMetaFileName(name) {
+		return ErrInvalidPath
+	}
+	if err := v.checkMetaDir(false); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	rel := path.Join(MetaDirName, name)
+	fi, err := v.fsRoot.Lstat(rel)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || fi.IsDir() {
+		return ErrInvalidPath
+	}
+	if err := v.fsRoot.Remove(rel); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else {
+		return err
+	}
+}
+
 func (v *Vault) checkMetaDir(create bool) error {
 	fi, err := v.fsRoot.Lstat(MetaDirName)
 	switch {
@@ -288,6 +318,27 @@ func (v *Vault) Resolve(docPath string) (string, error) {
 		return "", err
 	}
 	return filepath.Join(v.root, filepath.FromSlash(cleaned)), nil
+}
+
+// IsReadOnly 检查 Vault 内已有常规文件是否处于只读权限（Unix 无写权限位或 Windows 只读属性）。
+// 路径无效、不存在或为目录时返回 false，避免误判。
+func (v *Vault) IsReadOnly(docPath string) bool {
+	if v == nil || v.fsRoot == nil {
+		return false
+	}
+	cleaned, err := CleanDocPath(docPath)
+	if err != nil {
+		return false
+	}
+	targetRel, err := v.resolveTargetRel(cleaned)
+	if err != nil {
+		return false
+	}
+	info, err := v.fsRoot.Stat(targetRel)
+	if err != nil || info.IsDir() {
+		return false
+	}
+	return info.Mode().Perm()&0o222 == 0
 }
 
 type pathToken struct {

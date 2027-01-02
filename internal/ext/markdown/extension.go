@@ -13,8 +13,8 @@ const (
 	ExtensionID = "cella.markdown"
 	// DocKind 是 Markdown 文档在 core/ext 与 ui.ViewRegistry 中共享的稳定类型键。
 	DocKind ext.DocKind = "markdown"
-	// CmdToggleSourceMode 标识 ⌘/ 所见即所得与纯源码视图切换命令。
-	CmdToggleSourceMode = "markdown.toggle-source"
+	// CmdToggleSourceMode 标识 ⌘/ 所见即所得与纯源码视图切换命令（与 app.CmdToggleSourceMode 统一）。
+	CmdToggleSourceMode = "view.toggle-source-mode"
 )
 
 // Extension 实现 core/ext.Extension，向微内核注册 Markdown 会话工厂与视图切换命令。
@@ -37,14 +37,17 @@ func (*Extension) Manifest() ext.Manifest {
 	}
 }
 
-// Activate 向宿主注册 Markdown 会话工厂与快捷键命令。
+// Activate 向宿主注册 Markdown 会话工厂、索引提取器、链接改写器与快捷键命令。
 func (*Extension) Activate(_ context.Context, host ext.Host) error {
 	host.RegisterSessionFactory(sessionFactory{})
+	host.RegisterIndexExtractor(indexExtractor{})
+	host.RegisterLinkRewriter(linkRewriter{})
 	host.RegisterCommand(ext.CommandSpec{
 		ID:       CmdToggleSourceMode,
 		Title:    "切换所见即所得 / 源码视图",
+		Keywords: "markdown source wysiwyg 源码 模式 所见即所得 视图",
 		Shortcut: "⌘/",
-		Category: "编辑",
+		Category: "视图",
 	})
 	return nil
 }

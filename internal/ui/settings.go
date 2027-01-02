@@ -45,15 +45,24 @@ type shortcutEntry struct {
 
 func platformShortcuts() []shortcutEntry {
 	cmdCap, shiftCap, altCap := "Ctrl", "Shift", "Alt"
+	replaceCaps := []string{cmdCap, altCap, "F"}
 	if ui.Cmd == ui.Super {
 		cmdCap, shiftCap, altCap = "⌘", "⇧", "⌥"
+		replaceCaps = []string{altCap, cmdCap, "F"}
 	}
 	return []shortcutEntry{
 		{"窗口与导航", "切换左侧栏", "cmd+\\ ctrl+\\ ⌘\\", []string{cmdCap, "\\"}},
-		{"窗口与导航", "快速打开笔记", "cmd+p ctrl+p ⌘p", []string{cmdCap, "P"}},
+		{"窗口与导航", "切换右侧检视抽屉", "cmd+shift+\\ ctrl+shift+\\ ⌘⇧\\ inspector outline backlinks", []string{cmdCap, shiftCap, "\\"}},
+		{"窗口与导航", "快速打开笔记", "cmd+p ctrl+p ⌘p quick open", []string{cmdCap, "P"}},
+		{"窗口与导航", "全局全文检索", "cmd+shift+f ctrl+shift+f ⌘⇧f global search", []string{cmdCap, shiftCap, "F"}},
+		{"窗口与导航", "打开命令面板", "cmd+shift+p ctrl+shift+p ⌘⇧p command palette", []string{cmdCap, shiftCap, "P"}},
 		{"窗口与导航", "向右拆分窗格", "cmd+d ctrl+d ⌘d split horizontal", []string{cmdCap, "D"}},
 		{"窗口与导航", "向下拆分窗格", "cmd+shift+d ctrl+shift+d ⌘⇧d split vertical", []string{cmdCap, shiftCap, "D"}},
 		{"窗口与导航", "打开设置窗口", "cmd+, ctrl+, ⌘,", []string{cmdCap, ","}},
+		{"查找与替换", "页内查找", "cmd+f ctrl+f ⌘f find", []string{cmdCap, "F"}},
+		{"查找与替换", "页内替换", "cmd+alt+f ctrl+alt+f ⌥⌘f replace", replaceCaps},
+		{"查找与替换", "下一查找命中", "cmd+g ctrl+g ⌘g find next", []string{cmdCap, "G"}},
+		{"查找与替换", "上一查找命中", "cmd+shift+g ctrl+shift+g ⌘⇧g find prev", []string{cmdCap, shiftCap, "G"}},
 		{"文档与标签", "新建笔记", "cmd+n ctrl+n ⌘n", []string{cmdCap, "N"}},
 		{"文档与标签", "保存当前文档", "cmd+s ctrl+s ⌘s", []string{cmdCap, "S"}},
 		{"文档与标签", "切换源码模式", "cmd+/ ctrl+/ ⌘/ markdown source", []string{cmdCap, "/"}},
@@ -66,8 +75,9 @@ func platformShortcuts() []shortcutEntry {
 		{"Markdown 编辑", "行内代码", "cmd+e ctrl+e ⌘e code inline", []string{cmdCap, "E"}},
 		{"Markdown 编辑", "删除线", "cmd+shift+x ctrl+shift+x ⌘⇧x strike", []string{cmdCap, shiftCap, "X"}},
 		{"Markdown 编辑", "插入链接", "cmd+k ctrl+k ⌘k link", []string{cmdCap, "K"}},
+		{"Markdown 编辑", "跳转双链或链接", "cmd+click ctrl+click ⌘+单击 link wikilink", []string{cmdCap, "单击"}},
 		{"Markdown 编辑", "段内换行 / 单元格换行", "shift+enter ⇧↩ soft break", []string{shiftCap, "↩"}},
-		{"Markdown 编辑", "切换待办 / 跳出代码块 / 表格插行", "cmd+enter ⌘↩ task code table", []string{cmdCap, "↩"}},
+		{"Markdown 编辑", "跳转链接 / 切换待办 / 跳出代码块 / 表格插行", "cmd+enter ⌘↩ link task code table", []string{cmdCap, "↩"}},
 		{"Markdown 编辑", "删除表格当前行", "cmd+shift+backspace ⌘⇧⌫ table delete row", []string{cmdCap, shiftCap, "⌫"}},
 		{"Markdown 编辑", "跳出表格另起段落", "alt+enter ⌥↩ table exit", []string{altCap, "↩"}},
 		{"Markdown 编辑", "列表缩进 / 表格下一格", "tab indent table next", []string{"Tab"}},
@@ -323,6 +333,19 @@ func settingEntries(dismissPopups ui.Reader[uint64]) []settingEntry {
 				})
 			},
 		},
+		{
+			id:       "vault.rebuild-index",
+			category: "vault",
+			section:  "索引与缓存",
+			title:    "重建知识库索引",
+			desc:     "删除 .cella/index.bin 派生缓存并全量重新扫描当前知识库（不影响任何原始文档）",
+			keywords: "index rebuild cache search backlink 索引 重建 缓存 全文搜索 反链",
+			control: func(proj *Projection) {
+				settingsActionBtn("立即重建", func() {
+					proj.Ctrl.Dispatch(app.RebuildIndexCmd{})
+				})
+			},
+		},
 	}
 }
 
@@ -381,6 +404,15 @@ func NewSettingsView(proj *Projection) func() {
 			dismissAllPopups()
 			if searchEl.Valid() {
 				searchEl.Focus()
+			}
+		})
+		// 同步接收原生菜单栏 CmdOrCtrl+F 转发过来的设置窗搜索聚焦请求（规避跨平台菜单加速键拦截窗口级 Shortcut）。
+		ui.Watch(proj.FocusSettingsSearchSeq.Get, func(seq, prev uint64) {
+			if seq != prev {
+				dismissAllPopups()
+				if searchEl.Valid() {
+					searchEl.Focus()
+				}
 			}
 		})
 		ui.Shortcut(0, ui.KeyEscape, func() {

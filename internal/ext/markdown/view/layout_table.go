@@ -90,6 +90,7 @@ func placeTableColumns(env *layoutEnv, minW, maxW []float32, x, width float32, d
 type resolvedTableCell struct {
 	inline   markdown.Inline
 	spans    []ui.Span
+	links    []fragLink
 	docStart int
 	docEnd   int
 	gapFlag  bool
@@ -208,6 +209,7 @@ func layoutTableBlock(env *layoutEnv, blk markdown.Block, x, width float32, dept
 				docStart:       rc.docStart,
 				docEnd:         rc.docEnd,
 				defColor:       env.pal.Text,
+				links:          rc.links,
 				hasReplacedGap: rc.gapFlag,
 				gapOrigStart:   rc.gapOrigS,
 				gapOrigEnd:     rc.gapOrigE,
@@ -358,10 +360,11 @@ func resolveTableCell(
 		sm.Push(0, 0, 0)
 		in.Map = sm
 	}
-	spans := inlineToSpans(in, env.pal, env.monoFont, fontSize, env.pal.Text)
+	spans, links := inlineToSpans(env, in, docStart, fontSize, env.pal.Text)
 	return resolvedTableCell{
 		inline:   in,
 		spans:    spans,
+		links:    links,
 		docStart: docStart,
 		docEnd:   docEnd,
 		gapFlag:  gapFlag,

@@ -322,9 +322,8 @@ func (st *editorSession) hitTestTaskCheckbox(vx, vy float32) (taskHitArea, bool)
 	return taskHitArea{}, false
 }
 
-// scrollCaretIntoView 在键盘导航或输入后确保光标位于可视区域内（含宽表水平滚入可视区）。
-func (st *editorSession) scrollCaretIntoView() {
-	// 1. 若光标位于可横向滚动的宽表内，先将活动单元格平滑滚入表格可视区。
+// scrollTableCaretIntoView 若光标位于可横向滚动的宽表内，将活动单元格平滑滚入表格可视区。
+func (st *editorSession) scrollTableCaretIntoView() {
 	targetByte := st.sel.Head
 	if st.composing {
 		targetByte = st.replaceOriginSel.Min()
@@ -343,8 +342,12 @@ func (st *editorSession) scrollCaretIntoView() {
 			}
 		}
 	}
+}
 
-	// 2. 纵向滚入编辑器可视区。
+// scrollCaretIntoView 在键盘导航或输入后确保光标位于可视区域内（含宽表水平滚入可视区）。
+func (st *editorSession) scrollCaretIntoView() {
+	st.scrollTableCaretIntoView()
+
 	r, ok := st.caretDocRect()
 	if !ok || st.viewportH <= 0 {
 		return
@@ -355,4 +358,15 @@ func (st *editorSession) scrollCaretIntoView() {
 	} else if r.Y+r.H > st.scrollY+st.viewportH-margin {
 		st.scrollY = clampF32(r.Y+r.H-st.viewportH+margin, 0, st.maxScrollY())
 	}
+}
+
+// scrollCaretToBand 将光标所在行滚动到视口上方指定比例位置（如 0.22），用于全文搜索、反链与大纲跳转。
+func (st *editorSession) scrollCaretToBand(topFrac float32) {
+	st.scrollTableCaretIntoView()
+	r, ok := st.caretDocRect()
+	if !ok || st.viewportH <= 0 {
+		return
+	}
+	targetY := r.Y - st.viewportH*clampF32(topFrac, 0.08, 0.5)
+	st.scrollY = clampF32(targetY, 0, st.maxScrollY())
 }

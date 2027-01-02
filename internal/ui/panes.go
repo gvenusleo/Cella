@@ -51,17 +51,18 @@ func renderWorkspacePanes(
 	winSize ui.Reader[ui.Size],
 	titleBar ui.Reader[ui.TitleBar],
 	sidebarSlotW *ui.Memo[float32],
+	inspectorSlotW *ui.Memo[float32],
 ) {
 	c := ui.Current()
-	computeSize := func(w, h, slot float32) (float32, float32) {
-		cw := max(0, w-theme.IslandMargin*2-slot)
+	computeSize := func(w, h, leftSlot, rightSlot float32) (float32, float32) {
+		cw := max(0, w-theme.IslandMargin*2-leftSlot-rightSlot)
 		ch := max(0, h-theme.IslandMargin*2)
 		return cw, ch
 	}
 
 	contentSizeMemo := ui.NewMemo(func() ui.Size {
 		sz := winSize.Get()
-		cw, ch := computeSize(sz.Width, sz.Height, sidebarSlotW.Get())
+		cw, ch := computeSize(sz.Width, sz.Height, sidebarSlotW.Get(), inspectorSlotW.Get())
 		return ui.Size{Width: cw, Height: ch}
 	})
 	ui.AfterFrame(func() {
@@ -77,7 +78,7 @@ func renderWorkspacePanes(
 	layoutMemo := ui.NewMemoFunc(func() workspace.LayoutResult {
 		_ = proj.WorkspaceRev.Get()
 		sz := winSize.Get()
-		cw, ch := computeSize(sz.Width, sz.Height, sidebarSlotW.Get())
+		cw, ch := computeSize(sz.Width, sz.Height, sidebarSlotW.Get(), inspectorSlotW.Get())
 		if cw <= 0 || ch <= 0 {
 			// 测试或首帧尚未收到尺寸时给一个保底画布，避免空窗格。
 			cw = max(cw, workspace.MinSplitWidth)
@@ -114,7 +115,7 @@ func renderWorkspacePanes(
 		s.Position(s.Relative),
 	).Children(func() {
 		ui.For(visiblePanes, func(pp *PaneProjection) workspace.PaneID { return pp.ID }, func(pp *PaneProjection) {
-			renderPaneIsland(proj, pp, layoutMemo, winSize, titleBar, sidebarSlotW)
+			renderPaneIsland(proj, pp, layoutMemo, winSize, titleBar, sidebarSlotW, inspectorSlotW)
 		})
 
 		ui.For(visibleSplits, func(id workspace.SplitID) workspace.SplitID { return id }, func(splitID workspace.SplitID) {

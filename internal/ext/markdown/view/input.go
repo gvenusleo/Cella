@@ -7,6 +7,7 @@ import (
 	"unicode/utf8"
 
 	"cella/internal/app"
+	"cella/internal/core/ext"
 	"cella/internal/core/text"
 	"cella/internal/ext/markdown"
 	"github.com/egoist/mygo/transfer"
@@ -26,6 +27,7 @@ type editorBinding struct {
 	canvasEl            ui.Element
 	ctx                 *ui.Context
 	tableBarSig         *ui.Signal[tableToolbarState]
+	wikiSuggestSig      *ui.Signal[wikiSuggestState]
 	lastTableBar        tableToolbarState
 	lastVisibleImgs     []string
 	lastVisibleAssetGen uint64
@@ -103,6 +105,10 @@ func (b *editorBinding) ensureLayoutNow(stabilize bool) {
 
 func (b *editorBinding) repaint() {
 	b.syncTableToolbar()
+	b.syncWikiSuggest()
+	if pp := b.proj.proj.Pane(b.st.paneID); pp != nil && pp.CursorByte.Peek() != b.st.sel.Head {
+		pp.CursorByte.Set(b.st.sel.Head)
+	}
 	if b.canvasEl.Valid() {
 		b.canvasEl.Repaint()
 	}
@@ -123,6 +129,7 @@ func (b *editorBinding) handlePointer(ev ui.PointerEvent) {
 		if b.proj.proj.ActivePaneID.Peek() != st.paneID {
 			b.proj.ctrl.Dispatch(app.FocusPaneCmd{PaneID: st.paneID})
 		}
+		st.pendingJumpActive = false
 		b.touchInput(true)
 
 		// 1. 优先命中右侧滚动条轨道或滑块。
@@ -165,6 +172,30 @@ func (b *editorBinding) handlePointer(ev ui.PointerEvent) {
 			b.ensureLayoutNow(false)
 			b.repaint()
 			return
+		}
+
+		// 1d. 命中顶部只读 Frontmatter 属性区内的链接：站内链接支持单击或 ⌘+单击，外链需 ⌘+单击。
+		if ev.Clicks == 1 && (ev.Mods == 0 || ev.Mods == ui.Cmd) {
+			if fl, ok := st.hitTestFrontmatterLink(ev.X, ev.Y); ok {
+				if !ext.IsExternalURL(fl.target) || ev.Mods&ui.Cmd != 0 {
+					if st.composing {
+						b.commitComposingAsIs(false)
+					}
+					b.activateLink(fl)
+					return
+				}
+			}
+		}
+
+		// 1e. ⌘/Ctrl + 单击正文或表格链接：执行跳转或未解析双链独占建档，不进入拖选。
+		if ev.Clicks == 1 && ev.Mods&ui.Cmd != 0 {
+			if bl, ok := st.hitTestBodyLink(ev.X, ev.Y); ok {
+				if st.composing {
+					b.commitComposingAsIs(false)
+				}
+				b.activateLink(bl)
+				return
+			}
 		}
 
 		// 2. 命中任务复选框：直接切换 `[ ]` / `[x]`，不强行唤醒编辑态（docs/modules/01-markdown-editor.md §6.2）。
@@ -374,6 +405,7 @@ func (b *editorBinding) handleScroll(ev ui.ScrollEvent) bool {
 		}
 	}
 	if moved {
+		st.pendingJumpActive = false
 		b.scheduleVisibleImages()
 		b.repaint()
 		return true
@@ -411,6 +443,7 @@ func (b *editorBinding) handleKey(ev ui.KeyEvent) bool {
 	if st.buf == nil {
 		return false
 	}
+	st.pendingJumpActive = false
 	// IME 组字进行中：仅拦截 Esc 回滚，其余按键交由系统输入法处理。
 	if st.composing {
 		if ev.Key == ui.KeyEscape && ev.Mods == 0 {
@@ -418,6 +451,11 @@ func (b *editorBinding) handleKey(ev ui.KeyEvent) bool {
 			return true
 		}
 		return false
+	}
+
+	// [[ 双链模糊补全浮层展开时优先承接 ↑/↓/Enter/Tab/Esc（不抢焦点、不阻断正常打字）。
+	if b.handleWikiSuggestKey(ev) {
+		return true
 	}
 
 	cmdOnly := ev.Mods == ui.Cmd
@@ -456,6 +494,10 @@ func (b *editorBinding) handleKey(ev ui.KeyEvent) bool {
 		return b.applyFormatToggle("~~")
 	case cmdOnly && ev.Key == ui.KeyK:
 		return b.applyInsertLink()
+	case cmdOnly && ev.Key == ui.KeyEnter:
+		if lk, ok := st.linkAtCaret(); ok {
+			return b.activateLink(lk)
+		}
 	}
 
 	// 对齐 Winc live.rs:47-53：处于只读休眠态（未点击/未输入）时，方向键与翻页键仅平滑滚动视口，不唤醒编辑光标。

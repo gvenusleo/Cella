@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"cella/internal/app"
-	"cella/internal/core/workspace"
 	"cella/internal/ext/markdown"
 	mdview "cella/internal/ext/markdown/view"
 	"cella/internal/ui"
@@ -281,6 +280,19 @@ func main() {
 			})
 		}
 
+		// 统一检索卡片三模式允许在卡片已展开时互相热切，仅在确认框或文件操作弹窗打开时拦截。
+		runPickerMenuAction := func(win *mygo.Window, mode ui.PickerMode) {
+			if sw := host.getSettingsWindow(); sw != nil && win == sw {
+				return
+			}
+			host.Post(func() {
+				if !ctrl.VaultOpen() || proj.HasBlockingDialog() {
+					return
+				}
+				proj.OpenPicker(mode)
+			})
+		}
+
 		// 安装与 Winc 风格一致的 macOS / 跨平台原生应用菜单栏。
 		mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
 			{
@@ -334,8 +346,16 @@ func main() {
 					{
 						Label:       "打开知识库…",
 						Accelerator: "CmdOrCtrl+O",
-						Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-							pickVault()
+						Click: func(_ *mygo.MenuItem, win *mygo.Window) {
+							if sw := host.getSettingsWindow(); sw != nil && win == sw {
+								return
+							}
+							host.Post(func() {
+								if proj.HasModalOverlay() {
+									return
+								}
+								pickVault()
+							})
 						},
 					},
 					mygo.Separator(),
@@ -384,7 +404,16 @@ func main() {
 						Accelerator: "CmdOrCtrl+\\",
 						Click: func(_ *mygo.MenuItem, win *mygo.Window) {
 							runMainMenuAction(win, func() {
-								ctrl.Dispatch(app.ToggleSidebarCmd{})
+								proj.RunCommand(app.CmdToggleSidebar)
+							})
+						},
+					},
+					{
+						Label:       "切换右侧检视抽屉",
+						Accelerator: "CmdOrCtrl+Shift+\\",
+						Click: func(_ *mygo.MenuItem, win *mygo.Window) {
+							runMainMenuAction(win, func() {
+								proj.RunCommand(app.CmdToggleInspector)
 							})
 						},
 					},
@@ -393,7 +422,7 @@ func main() {
 						Accelerator: "CmdOrCtrl+/",
 						Click: func(_ *mygo.MenuItem, win *mygo.Window) {
 							runMainMenuAction(win, func() {
-								ctrl.Dispatch(app.ToggleViewModeCmd{PaneID: proj.ActivePaneID.Peek()})
+								proj.RunCommand(app.CmdToggleSourceMode)
 							})
 						},
 					},
@@ -403,13 +432,7 @@ func main() {
 						Accelerator: "CmdOrCtrl+D",
 						Click: func(_ *mygo.MenuItem, win *mygo.Window) {
 							runMainMenuAction(win, func() {
-								cw, ch := proj.ContentAreaSize()
-								ctrl.Dispatch(app.SplitPaneCmd{
-									AtPane:   proj.ActivePaneID.Peek(),
-									Axis:     workspace.AxisHorizontal,
-									ContentW: cw,
-									ContentH: ch,
-								})
+								proj.RunCommand(app.CmdSplitHorizontal)
 							})
 						},
 					},
@@ -418,13 +441,7 @@ func main() {
 						Accelerator: "CmdOrCtrl+Shift+D",
 						Click: func(_ *mygo.MenuItem, win *mygo.Window) {
 							runMainMenuAction(win, func() {
-								cw, ch := proj.ContentAreaSize()
-								ctrl.Dispatch(app.SplitPaneCmd{
-									AtPane:   proj.ActivePaneID.Peek(),
-									Axis:     workspace.AxisVertical,
-									ContentW: cw,
-									ContentH: ch,
-								})
+								proj.RunCommand(app.CmdSplitVertical)
 							})
 						},
 					},
@@ -432,7 +449,7 @@ func main() {
 						Label: "关闭当前窗格",
 						Click: func(_ *mygo.MenuItem, win *mygo.Window) {
 							runMainMenuAction(win, func() {
-								ctrl.Dispatch(app.ClosePaneCmd{PaneID: proj.ActivePaneID.Peek()})
+								proj.RunCommand(app.CmdClosePane)
 							})
 						},
 					},
@@ -441,9 +458,45 @@ func main() {
 						Label:       "快速打开…",
 						Accelerator: "CmdOrCtrl+P",
 						Click: func(_ *mygo.MenuItem, win *mygo.Window) {
+							runPickerMenuAction(win, ui.PickerModeQuickOpen)
+						},
+					},
+					{
+						Label:       "全库全文检索…",
+						Accelerator: "CmdOrCtrl+Shift+F",
+						Click: func(_ *mygo.MenuItem, win *mygo.Window) {
+							runPickerMenuAction(win, ui.PickerModeSearch)
+						},
+					},
+					{
+						Label:       "命令面板…",
+						Accelerator: "CmdOrCtrl+Shift+P",
+						Click: func(_ *mygo.MenuItem, win *mygo.Window) {
+							runPickerMenuAction(win, ui.PickerModeCommands)
+						},
+					},
+					mygo.Separator(),
+					{
+						Label:       "页内查找",
+						Accelerator: "CmdOrCtrl+F",
+						Click: func(_ *mygo.MenuItem, win *mygo.Window) {
+							if sw := host.getSettingsWindow(); sw != nil && win == sw {
+								host.Post(func() {
+									proj.FocusSettingsSearchSeq.Set(proj.FocusSettingsSearchSeq.Peek() + 1)
+								})
+								return
+							}
 							runMainMenuAction(win, func() {
-								proj.PickerQuery.Set("")
-								proj.PickerOpen.Set(true)
+								proj.OpenFindInActivePane(false)
+							})
+						},
+					},
+					{
+						Label:       "页内查找与替换",
+						Accelerator: "CmdOrCtrl+Alt+F",
+						Click: func(_ *mygo.MenuItem, win *mygo.Window) {
+							runMainMenuAction(win, func() {
+								proj.OpenFindInActivePane(true)
 							})
 						},
 					},
@@ -452,6 +505,15 @@ func main() {
 						Click: func(_ *mygo.MenuItem, win *mygo.Window) {
 							runMainMenuAction(win, func() {
 								proj.OpenTreeFilter()
+							})
+						},
+					},
+					mygo.Separator(),
+					{
+						Label: "重建知识库索引",
+						Click: func(_ *mygo.MenuItem, win *mygo.Window) {
+							runMainMenuAction(win, func() {
+								proj.RunCommand(app.CmdRebuildIndex)
 							})
 						},
 					},

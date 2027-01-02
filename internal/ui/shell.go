@@ -7,7 +7,6 @@ import (
 
 	"cella/internal/app"
 	"cella/internal/core/config"
-	"cella/internal/core/workspace"
 	"cella/internal/ui/theme"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -69,6 +68,28 @@ func NewShell(proj *Projection) func() {
 			return w >= need
 		})
 
+		// 右侧检视抽屉严格区分持久化偏好（InspectorOpen）与窄窗派生可见态（InspectorVisible）：
+		// 按侧栏当前受限宽度扣除可用余量，确保内容区永不跌破 CONTENT_MIN 且顶栏标签不与系统按钮重叠；
+		// 空间不足时优先自动隐藏检视抽屉而不覆写偏好，恢复宽度后自动还原（docs/ui.md §2.3）。
+		effectiveInspectorOpen := ui.NewMemo(func() bool {
+			if !proj.VaultOpen.Get() || !proj.InspectorOpen.Get() {
+				return false
+			}
+			w := winSize.Get().Width
+			if w <= 0 {
+				return true
+			}
+			tb := titleBar.Get()
+			need := theme.ContentMin + minInspectorWidth(tb) + theme.IslandMargin*2 + theme.IslandGap
+			if effectiveSidebarOpen.Get() {
+				minW := minSidebarWidth(tb)
+				maxW := maxSidebarWidth(w, minW)
+				curSideW := min(max(proj.SidebarWidth.Get(), minW), maxW)
+				need += curSideW + theme.IslandGap
+			}
+			return w >= need
+		})
+
 		// 侧栏收起或因窄窗折叠时立即关闭锚定在侧栏上的浮层，避免滑移途中悬空或在重开时复活。
 		ui.Watch(effectiveSidebarOpen.Get, func(open, _ bool) {
 			if !open {
@@ -84,12 +105,12 @@ func NewShell(proj *Projection) func() {
 			s.Background(s.Palette.Background),
 		).Children(func() {
 			ui.Show(proj.VaultOpen, func() {
-				renderWorkspaceShell(proj, winSize, titleBar, effectiveSidebarOpen)
+				renderWorkspaceShell(proj, winSize, titleBar, effectiveSidebarOpen, effectiveInspectorOpen)
 			}, func() {
 				renderOnboarding(proj, titleBar)
 			})
 
-			renderQuickOpenPicker(proj, winSize)
+			renderUnifiedSearchPalette(proj, winSize)
 			renderRenameDialog(proj, winSize)
 			renderNewFolderDialog(proj, winSize)
 			renderPendingPrompt(proj)
@@ -107,83 +128,96 @@ func openSettingsWindow(proj *Projection, tab string) {
 
 func registerWindowShortcuts(proj *Projection) {
 	ui.Shortcut(ui.Cmd, ui.KeyBackslash, func() {
-		if proj.VaultOpen.Peek() {
-			proj.Ctrl.Dispatch(app.ToggleSidebarCmd{})
+		if proj.VaultOpen.Peek() && !proj.HasModalOverlay() {
+			proj.RunCommand(app.CmdToggleSidebar)
+		}
+	})
+	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyBackslash, func() {
+		if proj.VaultOpen.Peek() && !proj.HasModalOverlay() {
+			proj.RunCommand(app.CmdToggleInspector)
 		}
 	})
 	ui.Shortcut(ui.Cmd, ui.KeySlash, func() {
 		if proj.VaultOpen.Peek() && !proj.HasModalOverlay() {
-			proj.Ctrl.Dispatch(app.ToggleViewModeCmd{PaneID: proj.ActivePaneID.Peek()})
+			proj.RunCommand(app.CmdToggleSourceMode)
 		}
 	})
 	ui.Shortcut(ui.Cmd, ui.KeyComma, func() {
-		openSettingsWindow(proj, "")
+		if !proj.HasBlockingDialog() {
+			openSettingsWindow(proj, "")
+		}
 	})
 	ui.Shortcut(ui.Cmd, ui.KeyP, func() {
-		if proj.VaultOpen.Peek() {
-			proj.DismissSidebarPopups()
-			proj.PickerQuery.Set("")
-			proj.PickerOpen.Set(true)
+		if proj.VaultOpen.Peek() && !proj.HasBlockingDialog() {
+			proj.OpenPicker(PickerModeQuickOpen)
+		}
+	})
+	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyP, func() {
+		if proj.VaultOpen.Peek() && !proj.HasBlockingDialog() {
+			proj.OpenPicker(PickerModeCommands)
+		}
+	})
+	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyF, func() {
+		if proj.VaultOpen.Peek() && !proj.HasBlockingDialog() {
+			proj.OpenPicker(PickerModeSearch)
+		}
+	})
+	ui.Shortcut(ui.Cmd, ui.KeyF, func() {
+		if proj.VaultOpen.Peek() && !proj.HasModalOverlay() {
+			proj.OpenFindInActivePane(false)
+		}
+	})
+	ui.Shortcut(ui.Cmd|ui.Alt, ui.KeyF, func() {
+		if proj.VaultOpen.Peek() && !proj.HasModalOverlay() {
+			proj.OpenFindInActivePane(true)
+		}
+	})
+	ui.Shortcut(ui.Cmd, ui.KeyG, func() {
+		if proj.VaultOpen.Peek() && !proj.HasModalOverlay() {
+			proj.StepFindInPane(proj.ActivePane(), 1)
+		}
+	})
+	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyG, func() {
+		if proj.VaultOpen.Peek() && !proj.HasModalOverlay() {
+			proj.StepFindInPane(proj.ActivePane(), -1)
 		}
 	})
 	ui.Shortcut(ui.Cmd, ui.KeyN, func() {
-		if proj.VaultOpen.Peek() {
-			proj.DismissSidebarPopups()
-			next := proj.Ctrl.NextAvailableNotePath("")
-			proj.Ctrl.Dispatch(app.CreateDocCmd{DocPath: next})
+		if proj.VaultOpen.Peek() && !proj.HasModalOverlay() {
+			proj.RunCommand(app.CmdNewNote)
 		}
 	})
 	ui.Shortcut(ui.Cmd, ui.KeyS, func() {
-		if proj.VaultOpen.Peek() {
+		if proj.VaultOpen.Peek() && !proj.HasModalOverlay() {
 			proj.Ctrl.Dispatch(app.SaveDocCmd{})
 		}
 	})
 	ui.Shortcut(ui.Cmd, ui.KeyD, func() {
 		if proj.VaultOpen.Peek() && !proj.HasModalOverlay() {
-			cw, ch := proj.ContentAreaSize()
-			proj.Ctrl.Dispatch(app.SplitPaneCmd{
-				AtPane:   proj.ActivePaneID.Peek(),
-				Axis:     workspace.AxisHorizontal,
-				ContentW: cw,
-				ContentH: ch,
-			})
+			proj.RunCommand(app.CmdSplitHorizontal)
 		}
 	})
 	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyD, func() {
 		if proj.VaultOpen.Peek() && !proj.HasModalOverlay() {
-			cw, ch := proj.ContentAreaSize()
-			proj.Ctrl.Dispatch(app.SplitPaneCmd{
-				AtPane:   proj.ActivePaneID.Peek(),
-				Axis:     workspace.AxisVertical,
-				ContentW: cw,
-				ContentH: ch,
-			})
+			proj.RunCommand(app.CmdSplitVertical)
 		}
 	})
 	ui.Shortcut(ui.Cmd, ui.KeyW, func() {
-		if !proj.VaultOpen.Peek() {
-			return
-		}
-		ap := proj.ActivePane()
-		if ap == nil {
-			return
-		}
-		tabs := ap.Tabs.Peek()
-		idx := ap.ActiveIdx.Peek()
-		if idx >= 0 && idx < len(tabs) {
-			proj.Ctrl.Dispatch(app.CloseTabCmd{
-				PaneID: ap.ID,
-				TabID:  tabs[idx].ID,
-			})
+		if proj.VaultOpen.Peek() && !proj.HasModalOverlay() {
+			proj.RunCommand(app.CmdCloseTab)
 		}
 	})
 
 	// ⌘⇧[ / ⌘⇧] 切换上一/下一标签。
 	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyBracketLeft, func() {
-		cycleTab(proj, -1)
+		if !proj.HasModalOverlay() {
+			cycleTab(proj, -1)
+		}
 	})
 	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyBracketRight, func() {
-		cycleTab(proj, 1)
+		if !proj.HasModalOverlay() {
+			cycleTab(proj, 1)
+		}
 	})
 
 	// ⌘1–⌘9 快速定位第 N 个标签（⌘9 在标签数大于 9 时跳至最后一个）。
@@ -193,7 +227,7 @@ func registerWindowShortcuts(proj *Projection) {
 	}
 	for i, k := range numKeys {
 		ui.Shortcut(ui.Cmd, k, func() {
-			if !proj.VaultOpen.Peek() {
+			if !proj.VaultOpen.Peek() || proj.HasModalOverlay() {
 				return
 			}
 			ap := proj.ActivePane()
@@ -264,11 +298,35 @@ func maxSidebarWidth(winW, minW float32) float32 {
 	return maxW
 }
 
+// minInspectorWidth 计算当前窗口系统标题栏布局下右侧检视抽屉的最小安全宽度，
+// 保障 Windows/Linux 右侧系统窗口按钮（tb.Right）与顶部「大纲 / 反链 / 信息」分段标签绝不重叠；
+// macOS（tb.Right=0）下精确等于 theme.InspectorMin（220 DIP）。
+func minInspectorWidth(tb ui.TitleBar) float32 {
+	const leftPadAndTabs = float32(10 + 144 + 12)
+	rightPad := float32(10)
+	if tb.Right > 0 {
+		rightPad = max(rightPad, tb.Right+6-theme.IslandMargin)
+	}
+	return max(theme.InspectorMin, float32(math.Ceil(float64(leftPadAndTabs+rightPad))))
+}
+
+func maxInspectorWidth(winW, minW, sidebarReserve float32) float32 {
+	maxW := max(minW, theme.InspectorMax)
+	if winW > 0 {
+		avail := float32(math.Floor(float64(winW - sidebarReserve - theme.ContentMin - theme.IslandMargin*2 - theme.IslandGap)))
+		if avail < maxW {
+			maxW = max(minW, avail)
+		}
+	}
+	return maxW
+}
+
 func renderWorkspaceShell(
 	proj *Projection,
 	winSize ui.Reader[ui.Size],
 	titleBar ui.Reader[ui.TitleBar],
 	effectiveSidebarOpen *ui.Memo[bool],
+	effectiveInspectorOpen *ui.Memo[bool],
 ) {
 	c := ui.Current()
 	clampedW := ui.NewMemo(func() float32 {
@@ -323,6 +381,77 @@ func renderWorkspaceShell(
 		return !effectiveSidebarOpen.Get() || !shown.Settled()
 	})
 
+	// 右侧检视抽屉与左侧栏岛完全对称：200ms 三次缓出、不挤压文字、左缘 6 DIP 隐形调宽热区。
+	clampedInspW := ui.NewMemo(func() float32 {
+		minW := minInspectorWidth(titleBar.Get())
+		sidebarReserve := float32(0)
+		if effectiveSidebarOpen.Get() {
+			sidebarReserve = clampedW.Get() + theme.IslandGap
+		}
+		maxW := maxInspectorWidth(winSize.Get().Width, minW, sidebarReserve)
+		return min(max(proj.InspectorWidth.Get(), minW), maxW)
+	})
+	lastOpenInspW := clampedInspW.Peek()
+	ui.Watch(func() float32 {
+		if effectiveInspectorOpen.Get() {
+			return clampedInspW.Get()
+		}
+		return -1
+	}, func(w, _ float32) {
+		if w > 0 {
+			lastOpenInspW = w
+		}
+	})
+	slideInspW := ui.NewMemo(func() float32 {
+		if effectiveInspectorOpen.Get() {
+			return clampedInspW.Get()
+		}
+		return lastOpenInspW
+	})
+	inspShown := ui.AnimateTo(func() float32 {
+		if effectiveInspectorOpen.Get() {
+			return 1
+		}
+		return 0
+	}, ui.Animation{Duration: sidebarAnimDuration, Ease: ui.EaseOut})
+	inspectorSlotW := ui.NewMemo(func() float32 {
+		fullW := float32(math.Round(float64(slideInspW.Get())))
+		return float32(math.Round(float64((fullW + theme.IslandGap) * inspShown.Get())))
+	})
+	inspectorHidden := ui.NewMemo(func() bool {
+		return !effectiveInspectorOpen.Get() && inspShown.Settled()
+	})
+
+	inspDragging := ui.NewSignal(false)
+	inspSplitterHidden := ui.NewMemo(func() bool {
+		if inspDragging.Get() {
+			return false
+		}
+		return !effectiveInspectorOpen.Get() || !inspShown.Settled()
+	})
+	var (
+		inspDragStartX      float32
+		inspDragStartW      float32
+		inspCollapsedByDrag bool
+	)
+	cancelInspDrag := func() {
+		if !inspDragging.Peek() {
+			return
+		}
+		inspDragging.Set(false)
+		if inspCollapsedByDrag {
+			inspCollapsedByDrag = false
+			if inspDragStartW != proj.InspectorWidth.Peek() {
+				proj.Ctrl.Dispatch(app.SetInspectorWidthCmd{Width: inspDragStartW})
+			}
+		}
+	}
+	ui.Watch(proj.InspectorOpen.Get, func(open, _ bool) {
+		if inspDragging.Peek() && open == inspCollapsedByDrag {
+			cancelInspDrag()
+		}
+	})
+
 	var (
 		dragStartX      float32
 		dragStartW      float32
@@ -352,6 +481,7 @@ func renderWorkspaceShell(
 	ui.Watch(c.WindowActive().Get, func(active, _ bool) {
 		if !active {
 			cancelDrag()
+			cancelInspDrag()
 		}
 	})
 
@@ -430,7 +560,34 @@ func renderWorkspaceShell(
 					})
 			})
 
-			renderWorkspacePanes(proj, winSize, titleBar, slotW)
+			renderWorkspacePanes(proj, winSize, titleBar, slotW, inspectorSlotW)
+
+			// 右侧按需检视抽屉岛：向右滑出裁切，保持内部完整宽度不挤压文字。
+			ui.Box().Style(
+				s.Height(s.Fill),
+				s.NoShrink(true),
+				s.Overflow(s.Clip),
+				s.Position(s.Relative),
+				s.Dynamic(func() s.Attr {
+					return s.Width(inspectorSlotW.Get())
+				}),
+			).Children(func() {
+				ui.Box().
+					Hidden(inspectorHidden).
+					Style(
+						s.Position(s.Absolute),
+						s.Top(0),
+						s.Bottom(0),
+						s.Left(theme.IslandGap),
+						s.Dynamic(func() s.Attr {
+							fullW := float32(math.Round(float64(slideInspW.Get())))
+							return s.Width(fullW)
+						}),
+					).
+					Children(func() {
+						renderInspectorIsland(proj, titleBar)
+					})
+			})
 		})
 
 		// 6 DIP 隐形分隔热区（对齐 Winc）：悬停与拖动仅切水平缩放光标，不绘制竖线；
@@ -524,6 +681,106 @@ func renderWorkspaceShell(
 				s.Dynamic(func() s.Attr {
 					fullW := float32(math.Round(float64(clampedW.Get())))
 					return s.Left(theme.IslandMargin + fullW)
+				}),
+			)
+
+		// 右侧检视抽屉左缘 6 DIP 隐形分隔热区：悬停切水平缩放光标，双击复位 260 DIP，右拖过窄自动收起。
+		ui.Box().
+			Hidden(inspSplitterHidden).
+			Focusable().
+			Role(ui.RoleSplitter).
+			Label("调整检视抽屉宽度").
+			OnFocus(func(focused bool) {
+				if !focused {
+					cancelInspDrag()
+				}
+			}).
+			OnKey(func(ev ui.KeyEvent) bool {
+				if ev.Mods != 0 {
+					return false
+				}
+				var delta float32
+				switch ev.Key {
+				case ui.KeyLeft:
+					delta = sidebarKeyStep
+				case ui.KeyRight:
+					delta = -sidebarKeyStep
+				default:
+					return false
+				}
+				minW := minInspectorWidth(titleBar.Peek())
+				sidebarReserve := float32(0)
+				if effectiveSidebarOpen.Peek() {
+					sidebarReserve = clampedW.Peek() + theme.IslandGap
+				}
+				maxW := maxInspectorWidth(winSize.Peek().Width, minW, sidebarReserve)
+				nextW := min(max(clampedInspW.Peek()+delta, minW), maxW)
+				if nextW != proj.InspectorWidth.Peek() {
+					proj.Ctrl.Dispatch(app.SetInspectorWidthCmd{Width: nextW})
+				}
+				return true
+			}).
+			OnPointer(func(ev ui.PointerEvent) {
+				if ev.Button != 0 {
+					if ev.Kind == ui.PointerPress {
+						cancelInspDrag()
+					}
+					return
+				}
+				switch ev.Kind {
+				case ui.PointerPress:
+					if ev.Clicks == 2 {
+						proj.Ctrl.Dispatch(app.SetInspectorWidthCmd{Width: theme.InspectorDefault})
+						return
+					}
+					inspDragStartX = ev.Window.X
+					inspDragStartW = clampedInspW.Peek()
+					inspCollapsedByDrag = false
+					inspDragging.Set(true)
+				case ui.PointerMove:
+					if !inspDragging.Peek() {
+						return
+					}
+					minW := minInspectorWidth(titleBar.Peek())
+					rawW := inspDragStartW - (ev.Window.X - inspDragStartX)
+					if rawW < minW/2 {
+						if !inspCollapsedByDrag {
+							inspCollapsedByDrag = true
+							if proj.InspectorOpen.Peek() {
+								proj.Ctrl.Dispatch(app.ToggleInspectorCmd{})
+							}
+						}
+						return
+					}
+					if inspCollapsedByDrag {
+						inspCollapsedByDrag = false
+						if !proj.InspectorOpen.Peek() {
+							proj.Ctrl.Dispatch(app.ToggleInspectorCmd{})
+						}
+					}
+					sidebarReserve := float32(0)
+					if effectiveSidebarOpen.Peek() {
+						sidebarReserve = clampedW.Peek() + theme.IslandGap
+					}
+					maxW := maxInspectorWidth(winSize.Peek().Width, minW, sidebarReserve)
+					nextW := float32(math.Round(float64(min(max(rawW, minW), maxW))))
+					if nextW != proj.InspectorWidth.Peek() {
+						proj.Ctrl.Dispatch(app.SetInspectorWidthCmd{Width: nextW})
+					}
+				case ui.PointerRelease, ui.PointerCancel:
+					cancelInspDrag()
+				}
+			}).
+			Style(
+				s.Position(s.Absolute),
+				s.ZIndex(5),
+				s.Top(theme.IslandMargin),
+				s.Bottom(theme.IslandMargin),
+				s.Width(theme.IslandGap),
+				s.Cursor(s.CursorResizeEW),
+				s.Dynamic(func() s.Attr {
+					fullW := float32(math.Round(float64(clampedInspW.Get())))
+					return s.Right(theme.IslandMargin + fullW)
 				}),
 			)
 	})

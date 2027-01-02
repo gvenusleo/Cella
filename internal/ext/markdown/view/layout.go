@@ -84,6 +84,7 @@ type laidFragment struct {
 	docStart   int // 本片段首字节在 Buffer 中的绝对 UTF-8 偏移
 	docEnd     int // 本片段末字节在 Buffer 中的绝对 UTF-8 偏移
 	defColor   s.Color
+	links      []fragLink // 仅含链接/双链的片段分配，支撑 ⌘+单击、⌘↩ 与悬停光标
 	isFence    bool
 	isPreedit  bool
 	// 若片段处于组字替换选区状态，记录被虚拟隐藏的原选区范围以反向映射光标。
@@ -133,6 +134,7 @@ type laidBlock struct {
 	shapes      []laidShape
 	frags       []laidFragment
 	tasks       []taskHitArea
+	fmLinks     []fmLinkHitArea
 	scrollers   []tableScroller
 	tableBar    *laidTableBar
 	hasFMToggle bool
@@ -323,8 +325,12 @@ func (st *editorSession) ensureLayout(
 	st.lastPreedit = st.preedit
 	st.lastFMCollapsed = st.frontmatterCollapsed
 
-	// 滚动稳定补偿（优先按光标锚定，其次在异步图片加载撑开上方内容时按视口顶块锚定）。
-	if hasAnchor && oldCaretDoc == st.sel.Head {
+	// 滚动稳定补偿（优先按大文档异步解析后的待执行跳转定位，其次按光标锚定，最后按异步图片加载顶块锚定）。
+	if st.pendingJumpActive && st.doc != nil && !st.sourceMode {
+		st.pendingJumpActive = false
+		st.pendingImgAnchorValid = false
+		st.scrollCaretToBand(0.22)
+	} else if hasAnchor && oldCaretDoc == st.sel.Head {
 		if r, ok := st.caretDocRect(); ok {
 			dy := r.Y - (oldScreenY + st.scrollY)
 			if dy > 0.5 || dy < -0.5 {
@@ -542,6 +548,10 @@ func (st *editorSession) layoutWYSIWYG(env *layoutEnv) {
 			if blockHasImage(blk) {
 				assetKey = st.assetGen
 			}
+			resKey := uint64(0)
+			if blockHasLink(blk) {
+				resKey = st.resolveGen
+			}
 			ck = cacheKey{
 				blockHash:  blockHash,
 				layoutW:    layoutWKey,
@@ -549,7 +559,7 @@ func (st *editorSession) layoutWYSIWYG(env *layoutEnv) {
 				themeGen:   st.themeGen,
 				fontGen:    st.fontGen,
 				assetGen:   assetKey,
-				resolveGen: st.resolveGen,
+				resolveGen: resKey,
 			}
 			usedKeys[ck] = struct{}{}
 			if cached, ok := st.cache[ck]; ok {
@@ -631,6 +641,15 @@ func cloneShiftedBlock(src *laidBlock, delta, newStart, newEnd int) *laidBlock {
 		for i, fr := range src.frags {
 			fr.docStart += delta
 			fr.docEnd += delta
+			if len(fr.links) > 0 {
+				lks := make([]fragLink, len(fr.links))
+				for j, lk := range fr.links {
+					lk.docStart += delta
+					lk.docEnd += delta
+					lks[j] = lk
+				}
+				fr.links = lks
+			}
 			frags[i] = fr
 		}
 		cp.frags = frags
@@ -709,6 +728,42 @@ func blockHasImage(blk markdown.Block) bool {
 	return false
 }
 
+// blockHasLink 递归判定顶层块是否包含普通链接、Wiki 双链、嵌入或引用式链接定义，
+// 使 ResolveGen 变化仅失效真正依赖解析表的块，避免文件增删触发全文档重排。
+func blockHasLink(blk markdown.Block) bool {
+	if blk.Kind == markdown.BlockLinkDef || blk.Kind == markdown.BlockFrontmatter {
+		return true
+	}
+	const linkMask = markdown.StyleLink | markdown.StyleWikiLink | markdown.StyleEmbed | markdown.StyleImage
+	for _, r := range blk.Inline.Runs {
+		if r.Style&linkMask != 0 {
+			return true
+		}
+	}
+	for _, row := range blk.Rows {
+		for _, cell := range row.Cells {
+			for _, r := range cell.Runs {
+				if r.Style&linkMask != 0 {
+					return true
+				}
+			}
+		}
+	}
+	for _, ch := range blk.Children {
+		if blockHasLink(ch) {
+			return true
+		}
+	}
+	for _, item := range blk.Items {
+		for _, sub := range item.Blocks {
+			if blockHasLink(sub) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func cloneShiftedBlockX(src *laidBlock, dx float32) *laidBlock {
 	if dx == 0 {
 		return src
@@ -748,6 +803,14 @@ func cloneShiftedBlockX(src *laidBlock, dx float32) *laidBlock {
 			tasks[i] = tk
 		}
 		cp.tasks = tasks
+	}
+	if len(src.fmLinks) > 0 {
+		fms := make([]fmLinkHitArea, len(src.fmLinks))
+		for i, fl := range src.fmLinks {
+			fl.rect.X += dx
+			fms[i] = fl
+		}
+		cp.fmLinks = fms
 	}
 	if len(src.scrollers) > 0 {
 		scrollers := make([]tableScroller, len(src.scrollers))
