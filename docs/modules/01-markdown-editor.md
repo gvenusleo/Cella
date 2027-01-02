@@ -143,7 +143,7 @@ type Anchor struct {
 ### 5.3 格式快捷键与输入触发
 
 - 快捷键：`⌘B`（粗体）、`⌘I`（斜体）、`⌘E`（行内代码）、`⇧⌘X`（删除线）、`⌘K`（插入或编辑链接，选中 URL 时自动填为目标地址）、`⌘/`（所见即所得与纯源码视图切换）。
-- 选中文本后键入配对标记（`*`、`~`、`` ` ``、`[`）支持自动包裹选区；输入 `[[` 时在光标旁弹出极轻的笔记自动补全浮层（数据来自 `core/index` 模糊匹配）。
+- 选中文本后键入配对标记（`*`、`~`、`` ` ``、`[`）支持自动包裹选区；输入 `[[` 时在光标几何位置旁弹出轻量化笔记自动补全浮层（数据来自 `core/index` 按文件名、路径、标题与别名模糊匹配，下方空间不足时自动翻至光标上方；输入 `#` 后自动续补目标文档标题锚点；支持 `↑`/`↓`/`Enter`/`Tab`/`Esc`，保持编辑器焦点并在 IME 组字期间暂停拦截按键）。
 
 ---
 
@@ -175,7 +175,7 @@ type Anchor struct {
 - **代码块**：圆角 `8 DIP` 微对比底色卡片（由 `card` 向 `frame` 方向轻度偏移，不加生硬重框），内边距 `12 × 16 DIP`；右上角仅在悬停或编辑时显现语言标签与一键复制按钮。
 - **YAML Frontmatter 属性区**：非活动态下将简单标量与单层列表（行内 `[a, b]` 及多行 `- item`）呈现为文档顶部**无重框、可一键折叠的纵向两列属性区**（标题行可点击折叠为单行摘要 `属性 · N 项`，左列以 `text_muted` 展示按内容自适应宽度的键名，右列展示标量值、双链高亮与轻胶囊多值标签，与下方正文仅以克制留白自然分隔，不与 H1 底横线产生视觉竞争）；嵌套对象或多行块标量安全回退为紧凑 YAML 卡片；点击任意属性行或光标移入时原地展开原始 `--- ... ---` YAML 源码块直接编辑（完整保留注释与顺序，支持单步撤销）。
 - **表格**：采用圆角 `6 DIP` 轻外框、行间横线与淡色列间竖线（无强调色选中边框），表头略加底色与 `Medium` 字重；窄表按内容自然宽度紧凑靠左摆放，宽表先向正文左右留白区域溢出，仍超出视口时保留最小可读列宽并启用单表横向平滑滚动、左右边缘渐隐与底部轻滚动条。
-- **双链与链接**：普通外链与已解析的 `[[双链]]` 使用 `accent`；目标不存在的未解析双链以次要色配淡虚下划线区分，点击可快速创建该笔记。
+- **双链与链接**：普通外链与已解析的 `[[双链]]` 使用 `accent`；目标不存在的未解析 Wiki 双链使用柔和语义色 `link_unresolved` 配虚线下划线（`DottedUnderline`），损坏的本地文件路径链接使用 `link_broken` 配虚线下划线。正文交互对齐 Winc 与 Live Preview：普通单击链接落笔并触发局部 Reveal 编辑原文；按住 `⌘/Ctrl` 悬停切手形光标并显示目标提示，**`⌘/Ctrl + 单击` 或光标位于链接上按 `⌘↩`** 触发跳转（站内文档直接打开，`[[#标题]]` 与 `#标题` 页内平滑定位，外链交由系统默认浏览器；未解析的 Wiki 双链触发跳转时经 Vault 路径校验与独占创建在当前文档目录或指定相对路径新建 `.md` 并打开，附件嵌入、外部 URL、非法路径与缺失标题锚点不触发建页；目标存在但标题不存在时打开文档并轻提示）。Frontmatter 只读属性区内的链接支持直接单击跳转。
 - **图片**：最大宽度不超过阅读列宽，带 `6 DIP` 轻圆角；加载中显示克制占位框，加载失败显示替代文字与路径提示。
 
 ### 6.3 四项特色直接操纵交互（模块化叠加，不增平时噪音）
@@ -195,11 +195,11 @@ type Anchor struct {
 
 ### 7.1 块级排版缓存、原生 `ui.Span` 能力与视口虚拟化
 
-- **行内排版**优先使用窗口/绘制上下文的 `c.ShapeRichText` / `p.ShapeRichText`（确保使用当前窗口与 `Tester` 的文本系统与主题字体）生成只读 `*ui.TextLayout`，并用同一组 `[]ui.Span` 调用 `Painter.TextSpans` 绘制。`Span.Style` 必须只包含常量属性（如 `s.Palette.*`，严禁传入响应式信号或函数以免 panic），用 `s.Of` 组合背景、圆角、内边距及文字装饰。每段独立行内代码和 `<kbd>` 使用彼此不同的非零 `Span.Box` 标识，折行时仅在组首尾保留圆角（共享缓存布局严禁调用 `EnablePaddedCarets()`）。未解析双链使用 `DottedUnderline` 和 `DecorationColor`，删除线语法 `~~...~~` 使用 `Strikethrough`，组字使用 `Underline`，上标使用 `BaselineShift`。行内图片以 `U+FFFC` 和 `ObjectWidth / ObjectHeight / ObjectDescent` 预留位置，由视图绘制图片。
+- **行内排版**优先使用窗口/绘制上下文的 `c.ShapeRichText` / `p.ShapeRichText`（确保使用当前窗口与 `Tester` 的文本系统与主题字体）生成只读 `*ui.TextLayout`，并用同一组 `[]ui.Span` 调用 `Painter.TextSpans` 绘制。`Span.Style` 必须只包含常量属性（如 `s.Palette.*`，严禁传入响应式信号或函数以免 panic），用 `s.Of` 组合背景、圆角、内边距及文字装饰。每段独立行内代码和 `<kbd>` 使用彼此不同的非零 `Span.Box` 标识，折行时仅在组首尾保留圆角（共享缓存布局严禁调用 `EnablePaddedCarets()`）。未解析双链与损坏本地链接分别使用 `LinkUnresolved` / `LinkBroken` 配 `DottedUnderline` 和 `DecorationColor`，页内查找高亮使用 `SearchMatch` / `SearchCurrent`（服从选区前景与组字下划线规则），删除线语法 `~~...~~` 使用 `Strikethrough`，组字使用 `Underline`，上标使用 `BaselineShift`。行内图片以 `U+FFFC` 和 `ObjectWidth / ObjectHeight / ObjectDescent` 预留位置，由视图绘制图片。
 - **会话作用域缓存与完整失效因子**：排版缓存**按文档会话独立维护**（避免不同文档的相同原文块错误共享相对路径资源与双链解析结果）。每个非活动顶层块按缓存键 `(BlockHash, LayoutWidth, ThemeGen, FontGen, AssetGen, ResolveGen)` 缓存排版产物 `LaidBlock`（包含预整形的 `ui.TextLayout`、块级底色/线条绘制项、图片槽位、块高度与标题锚点）：
   - `BlockHash`：顶层块原文切片与结构元数据的内容哈希；
-  - `AssetGen`：该块关联的图片解码完成或尺寸变化时递增；
-  - `ResolveGen`：当本文档的引用式链接定义（`LinkDefs`）变化、Vault 内双链目标被新建/删除/重命名，或当前文档被跨目录移动导致相对资源解析变化时递增（仅失效包含链接、双链或资源的块）；
+  - `AssetGen`：仅含图片的块带此因子（递归 `blockHasImage`），关联图片解码完成或尺寸变化时递增；
+  - `ResolveGen`：仅含链接、双链或引用定义的块带此因子（递归 `blockHasLink`），仅当本文档的引用式链接定义（`LinkDefs`）变化、Vault 文件集合或别名集合变化，或当前文档被跨目录移动时递增，普通正文编辑不触发全库链接重排；
   - **活动块（含光标局部 Reveal 与 IME 组字态）绕过静态缓存直接同步重排**。
 - **两级视口裁剪**：顶层块维护累计高度前缀和，每帧按滚动区域二分定位可见块（外加视口上下少量缓冲）；对于超长单个列表、表格或代码块，在块内部同样按行/子项执行视口裁剪，避免单个大块拖慢滚动。
 - **中文折行**：行内换行直接依托 `ui.TextLayout`（底层遵循 UAX #14 标准断行与中文标点避头尾规则），不在应用层重复编写断行器。
@@ -235,7 +235,8 @@ internal/ext/markdown/
 ├── reveal.go          # 光标级局部 Reveal、raw_with_preview 与 IME 组字内联排版结构生成
 ├── edit.go            # 回车、退格、缩进、围栏补全、格式包裹、块移动与图片缩放源码改写
 ├── table.go           # GFM 表格行切分与单元格增删改齐事务
-├── extract.go         # 实现 core/ext.IndexExtractor（提取标题、大纲、双链、Frontmatter 属性与全文）
+├── extract.go         # 实现 core/ext.IndexExtractor（提取标题、大纲、双链、Frontmatter 属性与轻量全文分段）
+├── rewrite.go         # 实现 core/ext.LinkRewriter（协同 core/index 解析结果生成入链与跨目录出链改写事务）
 └── view/              # 薄 MyGo 适配层（TextLayout 缓存、Painter 绘制、TextInputClient 桥接、TOC/手柄交互）
 ```
 
