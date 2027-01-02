@@ -80,7 +80,7 @@ func (c *imeClient) Command(name string, run bool) bool {
 		}
 		return true
 	case "paste":
-		if st.locked {
+		if st.locked || !c.b.canPaste() {
 			return false
 		}
 		if run {
@@ -120,7 +120,7 @@ func (c *imeClient) Command(name string, run bool) bool {
 		}
 		return true
 	case "delete":
-		if st.locked || st.sel.Empty() {
+		if st.locked || st.composing || st.sel.Empty() {
 			return false
 		}
 		if run {
@@ -302,6 +302,7 @@ func (c *imeClient) ReplaceText(r *ui.TextInputRange, txt string) {
 
 	if len(changes) > 0 && !(changes[0].Start == changes[0].End && changes[0].Insert == "") {
 		c.b.proj.ctrl.Dispatch(app.ApplyDocChangesCmd{
+			OriginPaneID:     st.paneID,
 			DocPath:          st.docPath,
 			Changes:          changes,
 			BeforeSel:        beforeSel,
@@ -309,6 +310,7 @@ func (c *imeClient) ReplaceText(r *ui.TextInputRange, txt string) {
 			Merge:            merge,
 			CoalescePrevUndo: coalesce,
 		})
+		c.b.syncNow()
 	} else {
 		st.sel = after
 	}
@@ -360,12 +362,16 @@ func (b *editorBinding) commitComposingAsIs(keepCoalesce bool) {
 	if pre != "" || start != end {
 		after := text.Caret(start + len(pre))
 		b.proj.ctrl.Dispatch(app.ApplyDocChangesCmd{
-			DocPath:   st.docPath,
-			Changes:   []text.Change{{Start: start, End: end, Insert: pre}},
-			BeforeSel: origSel,
-			AfterSel:  after,
-			Merge:     text.MergeNone,
+			OriginPaneID: st.paneID,
+			DocPath:      st.docPath,
+			Changes:      []text.Change{{Start: start, End: end, Insert: pre}},
+			BeforeSel:    origSel,
+			AfterSel:     after,
+			Merge:        text.MergeNone,
 		})
+		// MyGo 事件处理器运行在 reactive.Handle 批处理内，ui.Watch 会延迟到批末执行；
+		// 立即同步 st.doc 与 st.sel，避免紧随其后的点击/粘贴/表格工具栏读到过期文档快照触发越界。
+		b.syncNow()
 		if keepCoalesce {
 			st.unmarkCoalesce = true
 			st.unmarkRev = st.buf.Revision()

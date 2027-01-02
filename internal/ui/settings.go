@@ -44,13 +44,15 @@ type shortcutEntry struct {
 }
 
 func platformShortcuts() []shortcutEntry {
-	cmdCap, shiftCap := "Ctrl", "Shift"
+	cmdCap, shiftCap, altCap := "Ctrl", "Shift", "Alt"
 	if ui.Cmd == ui.Super {
-		cmdCap, shiftCap = "⌘", "⇧"
+		cmdCap, shiftCap, altCap = "⌘", "⇧", "⌥"
 	}
 	return []shortcutEntry{
 		{"窗口与导航", "切换左侧栏", "cmd+\\ ctrl+\\ ⌘\\", []string{cmdCap, "\\"}},
 		{"窗口与导航", "快速打开笔记", "cmd+p ctrl+p ⌘p", []string{cmdCap, "P"}},
+		{"窗口与导航", "向右拆分窗格", "cmd+d ctrl+d ⌘d split horizontal", []string{cmdCap, "D"}},
+		{"窗口与导航", "向下拆分窗格", "cmd+shift+d ctrl+shift+d ⌘⇧d split vertical", []string{cmdCap, shiftCap, "D"}},
 		{"窗口与导航", "打开设置窗口", "cmd+, ctrl+, ⌘,", []string{cmdCap, ","}},
 		{"文档与标签", "新建笔记", "cmd+n ctrl+n ⌘n", []string{cmdCap, "N"}},
 		{"文档与标签", "保存当前文档", "cmd+s ctrl+s ⌘s", []string{cmdCap, "S"}},
@@ -66,6 +68,8 @@ func platformShortcuts() []shortcutEntry {
 		{"Markdown 编辑", "插入链接", "cmd+k ctrl+k ⌘k link", []string{cmdCap, "K"}},
 		{"Markdown 编辑", "段内换行 / 单元格换行", "shift+enter ⇧↩ soft break", []string{shiftCap, "↩"}},
 		{"Markdown 编辑", "切换待办 / 跳出代码块 / 表格插行", "cmd+enter ⌘↩ task code table", []string{cmdCap, "↩"}},
+		{"Markdown 编辑", "删除表格当前行", "cmd+shift+backspace ⌘⇧⌫ table delete row", []string{cmdCap, shiftCap, "⌫"}},
+		{"Markdown 编辑", "跳出表格另起段落", "alt+enter ⌥↩ table exit", []string{altCap, "↩"}},
 		{"Markdown 编辑", "列表缩进 / 表格下一格", "tab indent table next", []string{"Tab"}},
 		{"Markdown 编辑", "列表退层 / 表格上一格", "shift+tab ⇧tab outdent table prev", []string{shiftCap, "Tab"}},
 	}

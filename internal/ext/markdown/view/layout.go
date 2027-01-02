@@ -6,6 +6,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"cella/internal/app"
 	"cella/internal/ext/markdown"
 	"cella/internal/ui/theme"
 	s "github.com/egoist/mygo/style"
@@ -55,16 +56,20 @@ const (
 )
 
 type laidShape struct {
-	kind   shapeKind
-	rect   ui.Rect // 相对顶层块左上角坐标
-	x0, y0 float32
-	x1, y1 float32
-	radius float32
-	width  float32
-	color  s.Color
-	color2 s.Color
-	flag   bool   // checked 状态（Checkbox）或 collapsed 状态（Chevron）
-	label  string // 图标文字 / 图片路径提示 / 语言徽标
+	kind       shapeKind
+	rect       ui.Rect // 相对顶层块左上角坐标
+	x0, y0     float32
+	x1, y1     float32
+	radius     float32
+	width      float32
+	color      s.Color
+	color2     s.Color
+	flag       bool           // checked 状态（Checkbox）或 collapsed 状态（Chevron）
+	label      string         // 图标文字 / 图片替代文字 / 语言徽标
+	subLabel   string         // 图片路径与错误提示
+	relPath    string         // 本地图片 Vault 相对路径（位图所有权归 imageStore，排版缓存绝不强引用像素）
+	imgState   imageLoadState // 图片加载状态
+	imgMetaGen uint64         // 排版瞬间对应的槽位状态/尺寸代际，用于跨窗格滚动入视口时检出过期缓存
 }
 
 // laidFragment 是统一承载正文段落、标题、列表项、表格单元格、代码行与源码行的最小可交互文本片段。
@@ -108,6 +113,17 @@ type tableScroller struct {
 	fragEnd    int
 }
 
+// laidTableBar 描述活动表格顶部悬浮轻操作条的锚定位置与列上下文（对齐 Winc table_toolbar）。
+type laidTableBar struct {
+	rect       ui.Rect // 相对顶层块左上角：X 固定在表格视口左缘（不随宽表横滚），Y 为表格顶缘
+	row        int
+	col        int
+	cols       int
+	align      markdown.Align
+	tableStart int
+	tableEnd   int
+}
+
 // laidBlock 保存一个顶层块的预整形文本片段、装饰几何、宽表滚动视口与交互热区。
 type laidBlock struct {
 	colX        float32 // 本块排版时对应的阅读列左缘 X，用于视口宽度变化而列宽不变时 O(1) 横向平移复用
@@ -118,6 +134,7 @@ type laidBlock struct {
 	frags       []laidFragment
 	tasks       []taskHitArea
 	scrollers   []tableScroller
+	tableBar    *laidTableBar
 	hasFMToggle bool
 	fmToggle    ui.Rect // 相对顶层块左上角的 Frontmatter 属性区折叠/展开按钮热区
 	// 顶层块覆盖的源码范围，用于快速定位光标所属块。
@@ -152,6 +169,10 @@ type layoutEnv struct {
 	colW         float32
 	src          string
 	linkDefs     string
+	docPath      string
+	ctrl         *app.Controller
+	session      *editorSession
+	images       *imageStore
 	caret        int
 	active       bool
 	composing    bool
@@ -272,6 +293,10 @@ func (st *editorSession) ensureLayout(
 		colW:         colW,
 		src:          st.snapText(),
 		linkDefs:     st.linkDefs,
+		docPath:      st.docPath,
+		ctrl:         st.ctrl,
+		session:      st,
+		images:       st.images,
 		caret:        rc,
 		active:       ra,
 		composing:    st.composing,
@@ -298,7 +323,7 @@ func (st *editorSession) ensureLayout(
 	st.lastPreedit = st.preedit
 	st.lastFMCollapsed = st.frontmatterCollapsed
 
-	// 滚动稳定补偿（对齐 Winc keep_caret_still）。
+	// 滚动稳定补偿（优先按光标锚定，其次在异步图片加载撑开上方内容时按视口顶块锚定）。
 	if hasAnchor && oldCaretDoc == st.sel.Head {
 		if r, ok := st.caretDocRect(); ok {
 			dy := r.Y - (oldScreenY + st.scrollY)
@@ -306,8 +331,34 @@ func (st *editorSession) ensureLayout(
 				st.scrollY = clampF32(st.scrollY+dy, 0, st.maxScrollY())
 			}
 		}
+		st.pendingImgAnchorValid = false
+	} else if st.pendingImgAnchorValid {
+		st.applyPendingImageAnchor()
 	}
 	st.scrollY = clampF32(st.scrollY, 0, st.maxScrollY())
+}
+
+func (st *editorSession) applyPendingImageAnchor() {
+	anchorStart := st.pendingImgAnchorDocStart
+	oldScreenY := st.pendingImgAnchorScreenY
+	st.pendingImgAnchorValid = false
+	if len(st.laid) == 0 || st.sourceMode {
+		return
+	}
+	bestIdx := -1
+	for i, ent := range st.laid {
+		if ent.block.docStart >= anchorStart {
+			bestIdx = i
+			break
+		}
+	}
+	if bestIdx < 0 {
+		return
+	}
+	dy := (st.laid[bestIdx].y - st.scrollY) - oldScreenY
+	if dy > 0.5 || dy < -0.5 {
+		st.scrollY = clampF32(st.scrollY+dy, 0, st.maxScrollY())
+	}
 }
 
 func (st *editorSession) maxScrollY() float32 {
@@ -487,13 +538,17 @@ func (st *editorSession) layoutWYSIWYG(env *layoutEnv) {
 			if blockHasTable(blk) {
 				vpKey = viewportWKey
 			}
+			assetKey := uint64(0)
+			if blockHasImage(blk) {
+				assetKey = st.assetGen
+			}
 			ck = cacheKey{
 				blockHash:  blockHash,
 				layoutW:    layoutWKey,
 				viewportW:  vpKey,
 				themeGen:   st.themeGen,
 				fontGen:    st.fontGen,
-				assetGen:   st.assetGen,
+				assetGen:   assetKey,
 				resolveGen: st.resolveGen,
 			}
 			usedKeys[ck] = struct{}{}
@@ -596,6 +651,12 @@ func cloneShiftedBlock(src *laidBlock, delta, newStart, newEnd int) *laidBlock {
 		}
 		cp.scrollers = scrollers
 	}
+	if src.tableBar != nil {
+		tb := *src.tableBar
+		tb.tableStart += delta
+		tb.tableEnd += delta
+		cp.tableBar = &tb
+	}
 	return &cp
 }
 
@@ -618,6 +679,36 @@ func blockHasTable(blk markdown.Block) bool {
 	return false
 }
 
+func blockHasImage(blk markdown.Block) bool {
+	for _, r := range blk.Inline.Runs {
+		if r.Object {
+			return true
+		}
+	}
+	for _, row := range blk.Rows {
+		for _, cell := range row.Cells {
+			for _, r := range cell.Runs {
+				if r.Object {
+					return true
+				}
+			}
+		}
+	}
+	for _, ch := range blk.Children {
+		if blockHasImage(ch) {
+			return true
+		}
+	}
+	for _, item := range blk.Items {
+		for _, sub := range item.Blocks {
+			if blockHasImage(sub) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func cloneShiftedBlockX(src *laidBlock, dx float32) *laidBlock {
 	if dx == 0 {
 		return src
@@ -626,6 +717,11 @@ func cloneShiftedBlockX(src *laidBlock, dx float32) *laidBlock {
 	cp.colX += dx
 	if cp.hasFMToggle {
 		cp.fmToggle.X += dx
+	}
+	if src.tableBar != nil {
+		tb := *src.tableBar
+		tb.rect.X += dx
+		cp.tableBar = &tb
 	}
 	if len(src.shapes) > 0 {
 		shapes := make([]laidShape, len(src.shapes))

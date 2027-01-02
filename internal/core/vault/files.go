@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"runtime"
@@ -13,6 +14,58 @@ import (
 )
 
 const maxAttachmentRetries = 1000
+
+// ReadBinary 通过 *os.Root 安全读取 Vault 内的本地常规二进制文件（如 Markdown 引用的本地图片），
+// 拒绝逃出根目录的软链、保留目录、命名管道（FIFO）等非常规文件以及超过 maxBytes 上限的文件。
+func (v *Vault) ReadBinary(docPath string, maxBytes int64) ([]byte, error) {
+	cleaned, err := CleanDocPath(docPath)
+	if err != nil {
+		return nil, err
+	}
+	targetRel, err := v.resolveTargetRel(cleaned)
+	if err != nil {
+		return nil, err
+	}
+	if maxBytes <= 0 {
+		maxBytes = MaxBinarySize
+	}
+	// Open 之前先经 *os.Root Stat 校验类型与体积，防止 POSIX FIFO 永久阻塞 Open 协程。
+	preInfo, err := v.fsRoot.Stat(targetRel)
+	if err != nil {
+		return nil, err
+	}
+	if !preInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: 目标不是常规文件", ErrInvalidPath)
+	}
+	if preInfo.Size() > maxBytes {
+		return nil, ErrTooLarge
+	}
+
+	f, err := v.fsRoot.Open(targetRel)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || !os.SameFile(preInfo, info) {
+		return nil, fmt.Errorf("%w: 目标不是常规文件或已在读取期间变更", ErrInvalidPath)
+	}
+	if info.Size() > maxBytes {
+		return nil, ErrTooLarge
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, ErrTooLarge
+	}
+	return data, nil
+}
 
 // Exists 通过 *os.Root 检查规范化路径是否在 Vault 内存在。
 func (v *Vault) Exists(docPath string) bool {

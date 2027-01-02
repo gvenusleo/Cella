@@ -273,4 +273,24 @@ func TestSaveAttachment(t *testing.T) {
 	if _, err := v.SaveAttachment("occupied", "png", []byte("x"), now); err == nil {
 		t.Fatal("expected SaveAttachment into regular file path to fail immediately")
 	}
+
+	// ReadBinary：正常读取、上限拒读、保留目录与逃逸软链拦截。
+	got, err := v.ReadBinary(p1, 1024)
+	if err != nil || string(got) != "fake-png-1" {
+		t.Fatalf("ReadBinary(%q) = %q, %v", p1, got, err)
+	}
+	if _, err := v.ReadBinary(p1, 4); !errors.Is(err, vault.ErrTooLarge) {
+		t.Fatalf("ReadBinary over maxBytes = %v, want ErrTooLarge", err)
+	}
+	if _, err := v.ReadBinary(".cella/config.json", 1024); !errors.Is(err, vault.ErrInvalidPath) {
+		t.Fatalf("ReadBinary reserved path = %v, want ErrInvalidPath", err)
+	}
+	if _, err := v.ReadBinary("assets", 1024); err == nil {
+		t.Fatal("expected ReadBinary on directory to fail")
+	}
+	for _, bad := range []string{"notes/a\x01b.md", "notes/a\x7fb.md", "notes/a\tb.md"} {
+		if _, err := vault.CleanDocPath(bad); !errors.Is(err, vault.ErrInvalidPath) {
+			t.Fatalf("CleanDocPath(%q) = %v, want ErrInvalidPath", bad, err)
+		}
+	}
 }

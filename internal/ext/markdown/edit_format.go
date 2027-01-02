@@ -1,6 +1,10 @@
 package markdown
 
 import (
+	"cmp"
+	"fmt"
+	"net/url"
+	"path"
 	"strings"
 
 	"cella/internal/core/text"
@@ -143,4 +147,79 @@ func WrapSelectionChanges(buf *text.Buffer, sel text.Selection, ch string) ([]te
 	ins := ch + inner + closeCh
 	return []text.Change{{Start: sMin, End: sMax, Insert: ins}},
 		text.Selection{Anchor: sMin + len(ch), Head: sMin + len(ch) + len(inner)}, true
+}
+
+// FormatImageLink 生成相对于 docPath 的标准 Markdown 图片语法 `![alt](relPath)`，
+// 过滤可能破坏 CommonMark 语法的控制字符、括号、反斜杠与反引号，并对路径特殊字符做百分号编码。
+func FormatImageLink(docPath, savedPath, alt string) string {
+	return fmt.Sprintf("![%s](%s)", SanitizeImageAlt(alt), MarkdownRelativePath(docPath, savedPath))
+}
+
+// SanitizeImageAlt 清洗图片替代文字，避免 `[`、`]`、`\`、反引号与控制字符破坏 Markdown 图片语法。
+func SanitizeImageAlt(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := range len(raw) {
+		ch := raw[i]
+		switch {
+		case ch == '[' || ch == ']' || ch == '\\' || ch == '`':
+			continue
+		case ch < 0x20 || ch == 0x7f:
+			b.WriteByte(' ')
+		default:
+			b.WriteByte(ch)
+		}
+	}
+	return cmp.Or(strings.TrimSpace(b.String()), "image")
+}
+
+// MarkdownRelativePath 计算从文档 docPath 所在目录到附件 savedPath 的 POSIX 相对路径，
+// 并对空格、括号、反斜杠与控制字符执行路径段百分号编码。
+func MarkdownRelativePath(docPath, savedPath string) string {
+	docDir := path.Dir(path.Clean(docPath))
+	target := path.Clean(savedPath)
+
+	var rel string
+	if docDir == "." || docDir == "" || docDir == "/" {
+		rel = target
+	} else {
+		fromParts := strings.Split(docDir, "/")
+		toParts := strings.Split(target, "/")
+		common := 0
+		for common < len(fromParts) && common < len(toParts) && fromParts[common] == toParts[common] {
+			common++
+		}
+		parts := make([]string, 0, len(fromParts)-common+len(toParts)-common)
+		for range len(fromParts) - common {
+			parts = append(parts, "..")
+		}
+		parts = append(parts, toParts[common:]...)
+		rel = strings.Join(parts, "/")
+	}
+
+	segs := strings.Split(rel, "/")
+	for i, seg := range segs {
+		if seg == "." || seg == ".." {
+			continue
+		}
+		segs[i] = encodeMarkdownPathSeg(seg)
+	}
+	return strings.Join(segs, "/")
+}
+
+func encodeMarkdownPathSeg(seg string) string {
+	var b strings.Builder
+	b.Grow(len(seg))
+	for i := range len(seg) {
+		ch := seg[i]
+		switch {
+		case ch <= 0x20 || ch == 0x7f:
+			b.WriteString(url.PathEscape(string(ch)))
+		case ch == '(' || ch == ')' || ch == '<' || ch == '>' || ch == '#' || ch == '?' || ch == '%' || ch == '"' || ch == '\'' || ch == '\\':
+			b.WriteString(url.PathEscape(string(ch)))
+		default:
+			b.WriteByte(ch)
+		}
+	}
+	return b.String()
 }

@@ -18,6 +18,8 @@ const (
 	MetaDirName = ".cella"
 	// MaxTextSize 是文本编辑器安全打开与保存的文件大小上限（10 MiB）。
 	MaxTextSize = 10 << 20
+	// MaxBinarySize 是本地图片与附件安全读取和粘贴落盘的大小上限（32 MiB）。
+	MaxBinarySize = 32 << 20
 
 	maxSymlinkHops = 32
 )
@@ -247,8 +249,11 @@ func isSafePathSegment(seg string) bool {
 	if seg == "" || seg == "." || seg == ".." {
 		return false
 	}
-	if strings.ContainsRune(seg, ':') {
-		return false
+	for i := range len(seg) {
+		ch := seg[i]
+		if ch < 0x20 || ch == 0x7f || ch == ':' {
+			return false
+		}
 	}
 	last := seg[len(seg)-1]
 	if last == '.' || last == ' ' {

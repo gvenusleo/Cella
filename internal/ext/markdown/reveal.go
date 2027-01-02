@@ -480,12 +480,20 @@ func assembleRevealedInline(stripped strippedLines, base Inline, isHeading bool,
 					em.emitSyntaxGap(srcCursor, el.Start)
 				}
 				em.emitSyntaxGap(el.Start, el.End)
-				// 源码与图片之间插入硬换行，使图片紧随源码下方继续渲染。
+				// 源码与图片之间插入硬换行，使图片紧随源码下方继续渲染；
+				// 图片对象锚点保持单调指向 el.End，防止 SourceMap 回退到 el.Start 导致下方向键陷入死循环。
 				nlPos := uint32(em.text.Len())
 				em.text.WriteByte('\n')
 				em.runs = append(em.runs, Run{Start: int(nlPos), End: em.text.Len()})
-				em.sm.Push(nlPos, uint32(stripped.toSource(el.End)), 0)
-				em.emitStyledRun(base, run, 0)
+				endSrc := uint32(stripped.toSource(el.End))
+				em.sm.Push(nlPos, endSrc, 0)
+				objPos := uint32(em.text.Len())
+				em.text.WriteString(base.Text[run.Start:run.End])
+				cp := run
+				cp.Start = int(objPos)
+				cp.End = em.text.Len()
+				em.runs = append(em.runs, cp)
+				em.sm.Push(objPos, endSrc, 0)
 				srcCursor = max(srcCursor, el.End)
 				continue
 			}

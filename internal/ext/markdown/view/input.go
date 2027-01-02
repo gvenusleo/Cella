@@ -1,6 +1,7 @@
 package view
 
 import (
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -8,15 +9,70 @@ import (
 	"cella/internal/app"
 	"cella/internal/core/text"
 	"cella/internal/ext/markdown"
+	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
+)
+
+const (
+	formatImageJPEG transfer.Format = "image/jpeg"
+	formatImageWebP transfer.Format = "image/webp"
+	formatImageGIF  transfer.Format = "image/gif"
 )
 
 // editorBinding 将单个挂载的 Markdown 画布元素与其宿主控制器、投影和编辑器会话绑定。
 type editorBinding struct {
-	proj     *cellaProjAdapter
-	st       *editorSession
-	canvasEl ui.Element
-	ctx      *ui.Context
+	proj                *cellaProjAdapter
+	st                  *editorSession
+	canvasEl            ui.Element
+	ctx                 *ui.Context
+	tableBarSig         *ui.Signal[tableToolbarState]
+	lastTableBar        tableToolbarState
+	lastVisibleImgs     []string
+	lastVisibleAssetGen uint64
+}
+
+// syncNow 立即将控制器会话最新 Buffer/事务同步到当前编辑器会话（在批处理事件内保障后续布局与命令零滞后）。
+func (b *editorBinding) syncNow() {
+	if b.proj == nil || b.proj.ctrl == nil || b.st == nil {
+		return
+	}
+	if sess := b.proj.ctrl.Session(b.st.docPath); sess != nil {
+		b.st.syncFromSession(sess, b.proj.ctrl.VaultGen())
+	}
+}
+
+// scheduleVisibleImages 仅在非 Draw 阶段检查当前视口可见图片：
+// 1. 更新本窗格可见图片集合供 LRU 优先避开在屏图片；
+// 2. 若其他窗格已完成该图解码但本窗格仍缓存旧 loading 排版，立即刷新本窗格排版；
+// 3. 仅当可见图片列表或失效代际变化时按需发起后台解码，杜绝超过 64 MiB 内存预算时的无限抖动循环。
+func (b *editorBinding) scheduleVisibleImages() {
+	if b.st == nil || b.st.closed || b.st.images == nil || b.proj == nil || b.proj.ctrl == nil {
+		return
+	}
+	refs := b.st.visibleImages()
+	paths := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		if ref.state != imageFailed {
+			paths = append(paths, ref.relPath)
+		}
+	}
+	b.st.images.setSessionVisible(b.st, paths)
+
+	if b.st.images.needsLayoutRefresh(refs) {
+		b.lastVisibleImgs = nil
+		b.st.onImageAssetUpdated(true)
+		return
+	}
+
+	invGen := b.st.images.invalidationGen
+	if invGen == b.lastVisibleAssetGen && slices.Equal(paths, b.lastVisibleImgs) {
+		return
+	}
+	b.lastVisibleAssetGen = invGen
+	b.lastVisibleImgs = paths
+	if len(paths) > 0 {
+		b.st.images.requestVisible(b.proj.ctrl, b.st, paths)
+	}
 }
 
 // touchInput 记录一次编辑或导航活动，刷新光标常亮起点并清除已过期的 GTK/IMM32 合并标记。
@@ -46,6 +102,7 @@ func (b *editorBinding) ensureLayoutNow(stabilize bool) {
 }
 
 func (b *editorBinding) repaint() {
+	b.syncTableToolbar()
 	if b.canvasEl.Valid() {
 		b.canvasEl.Repaint()
 	}
@@ -62,6 +119,9 @@ func (b *editorBinding) handlePointer(ev ui.PointerEvent) {
 	case ui.PointerPress:
 		if ev.Button != 0 {
 			return
+		}
+		if b.proj.proj.ActivePaneID.Peek() != st.paneID {
+			b.proj.ctrl.Dispatch(app.FocusPaneCmd{PaneID: st.paneID})
 		}
 		b.touchInput(true)
 
@@ -314,6 +374,7 @@ func (b *editorBinding) handleScroll(ev ui.ScrollEvent) bool {
 		}
 	}
 	if moved {
+		b.scheduleVisibleImages()
 		b.repaint()
 		return true
 	}
@@ -334,11 +395,12 @@ func (b *editorBinding) toggleTaskCheckbox(tk taskHitArea) {
 		repl = "[ ]"
 	}
 	b.proj.ctrl.Dispatch(app.ApplyDocChangesCmd{
-		DocPath:   st.docPath,
-		Changes:   []text.Change{{Start: tk.srcOff, End: tk.srcOff + 3, Insert: repl}},
-		BeforeSel: st.sel,
-		AfterSel:  st.sel,
-		Merge:     text.MergeNone,
+		OriginPaneID: st.paneID,
+		DocPath:      st.docPath,
+		Changes:      []text.Change{{Start: tk.srcOff, End: tk.srcOff + 3, Insert: repl}},
+		BeforeSel:    st.sel,
+		AfterSel:     st.sel,
+		Merge:        text.MergeNone,
 	})
 }
 
@@ -637,34 +699,30 @@ func (b *editorBinding) moveVertical(dir int, extend bool) {
 		st.hasGoalX = true
 	}
 
-	// 1. 若当前片段有多视觉行且未到首/末行，优先在片段内部按视觉行上下移动。
-	ei, fr := st.findFragmentForDocByte(st.sel.Head)
+	// 1. 若当前片段有多视觉行且未到首/末行，优先在片段内部按视觉行上下移动（跳过展开态图片下方的纯 \uFFFC 预览行）。
+	ei, fi, fr := st.findFragmentForDocByteIdx(st.sel.Head)
 	if ei >= 0 && fr != nil && fr.layout != nil && len(fr.layout.Lines) > 1 {
 		rIdx := fr.docByteToRune(st.sel.Head, false, 0)
 		lnIdx := fr.layout.CaretLine(ui.TextCaretPosition{Index: rIdx, Affinity: st.affinity})
 		targetLn := lnIdx + dir
+		for targetLn >= 0 && targetLn < len(fr.layout.Lines) && isPureObjectLine(fr, fr.layout.Lines[targetLn].Start, fr.layout.Lines[targetLn].End) {
+			targetLn += dir
+		}
 		if targetLn >= 0 && targetLn < len(fr.layout.Lines) {
 			line := fr.layout.Lines[targetLn]
 			pos := fr.layout.PositionAt(st.goalX-fr.x, line.Y+line.Height/2)
 			off := fr.runeToDocByte(pos.Index)
-			b.applyVerticalTarget(off, extend, pos.Affinity)
-			return
+			if (dir > 0 && off > st.sel.Head) || (dir < 0 && off < st.sel.Head) {
+				b.applyVerticalTarget(off, extend, pos.Affinity)
+				return
+			}
 		}
 	}
 
-	// 2. 跨片段/跨块：沿文档 Y 轴探测紧邻的上一/下一可命中视觉行。
-	targetY := curRect.Y - st.scrollY - max(10, curRect.H*0.6)
-	if dir > 0 {
-		targetY = curRect.Y - st.scrollY + curRect.H + max(10, curRect.H*0.6)
-	}
-	// 若跨过段间距仍落在同一字节，沿方向递进试探，避免停在段间空白。
-	for step := range 8 {
-		probeY := targetY + float32(dir*step*14)
-		off, aff, hit := st.hitTestPoint(st.goalX, probeY)
-		if hit && ((dir < 0 && off < st.sel.Head) || (dir > 0 && off > st.sel.Head)) {
-			b.applyVerticalTarget(off, extend, aff)
-			return
-		}
+	// 2. 跨片段/跨块：直接沿已排版块序列寻找紧邻的上一/下一视觉行片段（不受高图或块间距高度限制，并按 goalX 对齐表格列）。
+	if off, aff, hit := st.findAdjacentVerticalTarget(ei, fi, curRect, dir, st.goalX); hit {
+		b.applyVerticalTarget(off, extend, aff)
+		return
 	}
 	if dir < 0 {
 		b.applyVerticalTarget(0, extend, ui.TextDownstream)
@@ -675,6 +733,129 @@ func (b *editorBinding) moveVertical(dir int, extend bool) {
 		}
 		b.applyVerticalTarget(st.buf.Len(), extend, ui.TextDownstream)
 	}
+}
+
+func isPureObjectLine(fr *laidFragment, start, end int) bool {
+	if fr == nil || fr.layout == nil {
+		return false
+	}
+	hasObj := false
+	for idx := start; idx < end && idx < len(fr.layout.Runes); idx++ {
+		r := fr.layout.Runes[idx]
+		switch r {
+		case '\uFFFC':
+			hasObj = true
+		case '\n', '\r', ' ', '\t':
+		default:
+			return false
+		}
+	}
+	return hasObj
+}
+
+func (st *editorSession) findAdjacentVerticalTarget(curEI, curFI int, curRect ui.Rect, dir int, goalX float32) (int, ui.TextAffinity, bool) {
+	if len(st.laid) == 0 {
+		return 0, ui.TextDownstream, false
+	}
+	curY := curRect.Y
+	if curEI >= 0 && curEI < len(st.laid) && curFI >= 0 && curFI < len(st.laid[curEI].block.frags) {
+		curY = st.laid[curEI].y + st.laid[curEI].block.frags[curFI].y
+	}
+
+	type cand struct {
+		ei, fi int
+		fy     float32
+		fx     float32
+		fw     float32
+	}
+	bestRowY := float32(0)
+	hasRow := false
+	var rowCands []cand
+
+	for ei, ent := range st.laid {
+		for fi := range ent.block.frags {
+			if ei == curEI && fi == curFI {
+				continue
+			}
+			f := &ent.block.frags[fi]
+			if f.isFence || f.layout == nil {
+				continue
+			}
+			fy := ent.y + f.y
+			if dir > 0 {
+				if fy <= curY+1 || f.docEnd <= st.sel.Head {
+					continue
+				}
+				if !hasRow || fy < bestRowY-4 {
+					bestRowY = fy
+					hasRow = true
+					rowCands = rowCands[:0]
+				} else if fy > bestRowY+4 {
+					continue
+				}
+			} else {
+				if fy >= curY-1 || f.docStart >= st.sel.Head {
+					continue
+				}
+				if !hasRow || fy > bestRowY+4 {
+					bestRowY = fy
+					hasRow = true
+					rowCands = rowCands[:0]
+				} else if fy < bestRowY-4 {
+					continue
+				}
+			}
+			var sx float32
+			if sc, inSc := ent.block.scrollerForFrag(fi); inSc {
+				sx = st.tableScrollOffset(sc)
+			}
+			rowCands = append(rowCands, cand{ei: ei, fi: fi, fy: fy, fx: f.x - sx, fw: f.w})
+		}
+	}
+	if !hasRow || len(rowCands) == 0 {
+		return 0, ui.TextDownstream, false
+	}
+
+	// 同行存在多个片段（例如表格多列）时，选择横向最接近 goalX 的片段。
+	best := rowCands[0]
+	bestDist := horizDistToRange(goalX, best.fx, best.fx+best.fw)
+	for _, c := range rowCands[1:] {
+		if d := horizDistToRange(goalX, c.fx, c.fx+c.fw); d < bestDist {
+			best = c
+			bestDist = d
+		}
+	}
+	f := &st.laid[best.ei].block.frags[best.fi]
+	if len(f.layout.Lines) == 0 {
+		if dir > 0 {
+			return f.docStart, ui.TextDownstream, true
+		}
+		return f.docEnd, ui.TextDownstream, true
+	}
+	lnIdx := 0
+	if dir < 0 {
+		lnIdx = len(f.layout.Lines) - 1
+	}
+	line := f.layout.Lines[lnIdx]
+	pos := f.layout.PositionAt(goalX-best.fx, line.Y+line.Height/2)
+	off := f.runeToDocByte(pos.Index)
+	if (dir > 0 && off <= st.sel.Head) || (dir < 0 && off >= st.sel.Head) {
+		if dir > 0 {
+			return f.docStart, ui.TextDownstream, f.docStart > st.sel.Head
+		}
+		return f.docEnd, ui.TextDownstream, f.docEnd < st.sel.Head
+	}
+	return off, pos.Affinity, true
+}
+
+func horizDistToRange(x, lo, hi float32) float32 {
+	if x < lo {
+		return lo - x
+	}
+	if x > hi {
+		return x - hi
+	}
+	return 0
 }
 
 func (b *editorBinding) movePage(dir int, extend bool) {
@@ -739,12 +920,14 @@ func (b *editorBinding) handleEnter(shift, cmd, alt bool) {
 	}
 	if len(res.Changes) > 0 {
 		b.proj.ctrl.Dispatch(app.ApplyDocChangesCmd{
-			DocPath:   st.docPath,
-			Changes:   res.Changes,
-			BeforeSel: beforeSel,
-			AfterSel:  res.AfterSel,
-			Merge:     text.MergeNone,
+			OriginPaneID: st.paneID,
+			DocPath:      st.docPath,
+			Changes:      res.Changes,
+			BeforeSel:    beforeSel,
+			AfterSel:     res.AfterSel,
+			Merge:        text.MergeNone,
 		})
+		b.syncNow()
 	} else {
 		st.sel = clampSelection(res.AfterSel, st.buf)
 		st.laidValid = false
@@ -786,12 +969,14 @@ func (b *editorBinding) handleTab(outdent bool) {
 	}
 	if len(changes) > 0 {
 		b.proj.ctrl.Dispatch(app.ApplyDocChangesCmd{
-			DocPath:   st.docPath,
-			Changes:   changes,
-			BeforeSel: beforeSel,
-			AfterSel:  after,
-			Merge:     text.MergeNone,
+			OriginPaneID: st.paneID,
+			DocPath:      st.docPath,
+			Changes:      changes,
+			BeforeSel:    beforeSel,
+			AfterSel:     after,
+			Merge:        text.MergeNone,
 		})
+		b.syncNow()
 	} else if after != beforeSel {
 		st.sel = clampSelection(after, st.buf)
 		st.laidValid = false
@@ -817,12 +1002,14 @@ func (b *editorBinding) applyFormatToggle(mark string) bool {
 	}
 	if len(changes) > 0 {
 		b.proj.ctrl.Dispatch(app.ApplyDocChangesCmd{
-			DocPath:   st.docPath,
-			Changes:   changes,
-			BeforeSel: beforeSel,
-			AfterSel:  after,
-			Merge:     text.MergeNone,
+			OriginPaneID: st.paneID,
+			DocPath:      st.docPath,
+			Changes:      changes,
+			BeforeSel:    beforeSel,
+			AfterSel:     after,
+			Merge:        text.MergeNone,
 		})
+		b.syncNow()
 	} else {
 		st.sel = clampSelection(after, st.buf)
 		st.laidValid = false
@@ -849,12 +1036,14 @@ func (b *editorBinding) applyInsertLink() bool {
 	}
 	if len(changes) > 0 {
 		b.proj.ctrl.Dispatch(app.ApplyDocChangesCmd{
-			DocPath:   st.docPath,
-			Changes:   changes,
-			BeforeSel: beforeSel,
-			AfterSel:  after,
-			Merge:     text.MergeNone,
+			OriginPaneID: st.paneID,
+			DocPath:      st.docPath,
+			Changes:      changes,
+			BeforeSel:    beforeSel,
+			AfterSel:     after,
+			Merge:        text.MergeNone,
 		})
+		b.syncNow()
 	}
 	st.affinity = ui.TextDownstream
 	st.hasGoalX = false
@@ -865,36 +1054,7 @@ func (b *editorBinding) applyInsertLink() bool {
 }
 
 func (b *editorBinding) tryDeleteTableRow() bool {
-	st := b.st
-	if st.sourceMode || st.doc == nil || st.buf == nil {
-		return false
-	}
-	sMin := st.sel.Min()
-	lf, ok := markdown.FindLeafAt(st.doc, &st.drift, st.buf, sMin)
-	if !ok || lf.Kind != markdown.LeafTable || sMin < lf.Start || sMin > lf.End {
-		return false
-	}
-	src := st.snapText()
-	tblSrc := src[lf.Start:lf.End]
-	updated, newCaret, ok := markdown.TableChange(tblSrc, sMin-lf.Start, markdown.TableDeleteRow)
-	if !ok {
-		return false
-	}
-	beforeSel := st.sel
-	changes := []text.Change{{Start: lf.Start, End: lf.End, Insert: updated}}
-	b.proj.ctrl.Dispatch(app.ApplyDocChangesCmd{
-		DocPath:   st.docPath,
-		Changes:   changes,
-		BeforeSel: beforeSel,
-		AfterSel:  text.Caret(lf.Start + newCaret),
-		Merge:     text.MergeNone,
-	})
-	st.clearSoftBreak()
-	st.hasGoalX = false
-	b.ensureLayoutNow(true)
-	st.scrollCaretIntoView()
-	b.repaint()
-	return true
+	return b.applyTableChange(markdown.TableDeleteRow)
 }
 
 func (b *editorBinding) tryAppendBelowNonProse() bool {
@@ -919,12 +1079,14 @@ func (b *editorBinding) tryAppendBelowNonProse() bool {
 	end := len(src)
 	beforeSel := st.sel
 	b.proj.ctrl.Dispatch(app.ApplyDocChangesCmd{
-		DocPath:   st.docPath,
-		Changes:   []text.Change{{Start: end, End: end, Insert: ins}},
-		BeforeSel: beforeSel,
-		AfterSel:  text.Caret(end + len(ins)),
-		Merge:     text.MergeNone,
+		OriginPaneID: st.paneID,
+		DocPath:      st.docPath,
+		Changes:      []text.Change{{Start: end, End: end, Insert: ins}},
+		BeforeSel:    beforeSel,
+		AfterSel:     text.Caret(end + len(ins)),
+		Merge:        text.MergeNone,
 	})
+	b.syncNow()
 	st.clearSoftBreak()
 	st.hasGoalX = false
 	b.ensureLayoutNow(true)
@@ -954,12 +1116,14 @@ func (b *editorBinding) insertPlainText(ins string, merge text.MergeKind) {
 	}
 	st.clearSoftBreak()
 	b.proj.ctrl.Dispatch(app.ApplyDocChangesCmd{
-		DocPath:   st.docPath,
-		Changes:   changes,
-		BeforeSel: beforeSel,
-		AfterSel:  after,
-		Merge:     merge,
+		OriginPaneID: st.paneID,
+		DocPath:      st.docPath,
+		Changes:      changes,
+		BeforeSel:    beforeSel,
+		AfterSel:     after,
+		Merge:        merge,
 	})
+	b.syncNow()
 	st.hasGoalX = false
 	b.ensureLayoutNow(true)
 	st.scrollCaretIntoView()
@@ -985,12 +1149,14 @@ func (b *editorBinding) deleteStep(forward, word, toLineEdge bool) {
 				merge = text.MergeNone
 			}
 			b.proj.ctrl.Dispatch(app.ApplyDocChangesCmd{
-				DocPath:   st.docPath,
-				Changes:   changes,
-				BeforeSel: beforeSel,
-				AfterSel:  after,
-				Merge:     merge,
+				OriginPaneID: st.paneID,
+				DocPath:      st.docPath,
+				Changes:      changes,
+				BeforeSel:    beforeSel,
+				AfterSel:     after,
+				Merge:        merge,
 			})
+			b.syncNow()
 		} else if after != beforeSel {
 			st.sel = clampSelection(after, st.buf)
 			st.laidValid = false
@@ -1059,12 +1225,14 @@ func (b *editorBinding) deleteStep(forward, word, toLineEdge bool) {
 		return
 	}
 	b.proj.ctrl.Dispatch(app.ApplyDocChangesCmd{
-		DocPath:   st.docPath,
-		Changes:   changes,
-		BeforeSel: beforeSel,
-		AfterSel:  after,
-		Merge:     merge,
+		OriginPaneID: st.paneID,
+		DocPath:      st.docPath,
+		Changes:      changes,
+		BeforeSel:    beforeSel,
+		AfterSel:     after,
+		Merge:        merge,
 	})
+	b.syncNow()
 	st.hasGoalX = false
 	b.ensureLayoutNow(true)
 	st.scrollCaretIntoView()
@@ -1107,6 +1275,20 @@ func (b *editorBinding) cmdCut() {
 	b.deleteStep(false, false, false)
 }
 
+func (b *editorBinding) canPaste() bool {
+	if b.ctx == nil {
+		return false
+	}
+	cb := b.ctx.Clipboard()
+	for _, f := range cb.Formats() {
+		switch f {
+		case transfer.Text, transfer.FileList, transfer.PNG, formatImageJPEG, formatImageWebP, formatImageGIF:
+			return true
+		}
+	}
+	return cb.Text() != ""
+}
+
 func (b *editorBinding) cmdPaste() {
 	st := b.st
 	if st.locked || st.buf == nil || b.ctx == nil {
@@ -1115,13 +1297,93 @@ func (b *editorBinding) cmdPaste() {
 	if st.composing {
 		b.commitComposingAsIs(false)
 	}
-	clip := b.ctx.Clipboard().Text()
-	if clip == "" {
+	cb := b.ctx.Clipboard()
+	// 严禁请求 transfer.URIList：只接受操作系统文件管理器提供的 transfer.FileList，防止恶意网页复制 file:// 或 UNC 路径诱导静默读取。
+	hasFileList := slices.Contains(cb.Formats(), transfer.FileList)
+	data := cb.Data(
+		transfer.FileList,
+		transfer.Text,
+		transfer.PNG,
+		formatImageJPEG,
+		formatImageWebP,
+		formatImageGIF,
+	)
+
+	var reloadGen uint64
+	if sess := b.proj.ctrl.Session(st.docPath); sess != nil {
+		reloadGen = sess.ReloadGen
+	}
+
+	// 剪贴板粘贴优先级对齐 Winc：1) 系统 FileList 中的单张本地图片文件 → 2) 纯文本 → 3) 位图图片字节。
+	// 纯文本优先于位图，避免从浏览器/办公软件复制富文本时伴随预览位图被误存为图片。
+	if hasFileList {
+		if files, err := data.Files(); err == nil && len(files) == 1 {
+			if ext, ok := supportedClipboardImageExt(files[0]); ok {
+				alt := clipboardImageAltFromPath(files[0])
+				b.touchInput(true)
+				st.active = true
+				b.proj.ctrl.Dispatch(app.PasteImageCmd{
+					PaneID:            st.paneID,
+					DocPath:           st.docPath,
+					SessionID:         st.sessID,
+					ExpectedRev:       st.buf.Revision(),
+					HasExpectedRev:    true,
+					ExpectedReloadGen: reloadGen,
+					Sel:               st.sel,
+					Ext:               ext,
+					SourceFilePath:    files[0],
+					FormatLink: func(docPath, savedPath string) string {
+						return markdown.FormatImageLink(docPath, savedPath, alt)
+					},
+				})
+				return
+			}
+		}
+	}
+
+	if rawText, err := data.Read(transfer.Text); err == nil && len(rawText) > 0 {
+		b.touchInput(true)
+		st.active = true
+		b.insertPlainText(string(rawText), text.MergeNone)
 		return
 	}
-	b.touchInput(true)
-	st.active = true
-	b.insertPlainText(clip, text.MergeNone)
+
+	imageFormats := []struct {
+		format transfer.Format
+		ext    string
+	}{
+		{transfer.PNG, "png"},
+		{formatImageJPEG, "jpg"},
+		{formatImageWebP, "webp"},
+		{formatImageGIF, "gif"},
+	}
+	for _, cand := range imageFormats {
+		if imgBytes, err := data.Read(cand.format); err == nil && len(imgBytes) > 0 {
+			b.touchInput(true)
+			st.active = true
+			b.proj.ctrl.Dispatch(app.PasteImageCmd{
+				PaneID:            st.paneID,
+				DocPath:           st.docPath,
+				SessionID:         st.sessID,
+				ExpectedRev:       st.buf.Revision(),
+				HasExpectedRev:    true,
+				ExpectedReloadGen: reloadGen,
+				Sel:               st.sel,
+				Ext:               cand.ext,
+				Data:              imgBytes,
+				FormatLink: func(docPath, savedPath string) string {
+					return markdown.FormatImageLink(docPath, savedPath, "image")
+				},
+			})
+			return
+		}
+	}
+
+	if clip := cb.Text(); clip != "" {
+		b.touchInput(true)
+		st.active = true
+		b.insertPlainText(clip, text.MergeNone)
+	}
 }
 
 func (b *editorBinding) cmdUndo() {
@@ -1131,7 +1393,8 @@ func (b *editorBinding) cmdUndo() {
 	}
 	b.touchInput(true)
 	st.active = true
-	b.proj.ctrl.Dispatch(app.UndoDocCmd{DocPath: st.docPath})
+	b.proj.ctrl.Dispatch(app.UndoDocCmd{OriginPaneID: st.paneID, DocPath: st.docPath})
+	b.syncNow()
 	b.ensureLayoutNow(true)
 	st.scrollCaretIntoView()
 	b.repaint()
@@ -1144,7 +1407,8 @@ func (b *editorBinding) cmdRedo() {
 	}
 	b.touchInput(true)
 	st.active = true
-	b.proj.ctrl.Dispatch(app.RedoDocCmd{DocPath: st.docPath})
+	b.proj.ctrl.Dispatch(app.RedoDocCmd{OriginPaneID: st.paneID, DocPath: st.docPath})
+	b.syncNow()
 	b.ensureLayoutNow(true)
 	st.scrollCaretIntoView()
 	b.repaint()

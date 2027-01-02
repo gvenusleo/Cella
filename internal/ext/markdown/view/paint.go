@@ -135,11 +135,7 @@ func (st *editorSession) paintShapes(p *ui.Painter, shapes []laidShape, ox, oy, 
 			l := p.ShapeText(sh.label, lblSt, r.W+16)
 			p.Text(l, r.X+r.W-l.Width, r.Y+(r.H-l.Height)/2, sh.color)
 		case shapeImageBox:
-			p.Fill(r, sh.color, sh.radius)
-			p.Border(r, sh.color2, 1, sh.radius)
-			lblSt := s.Of(s.FontSize(theme.FontUISmall), s.TextColor(pal.TextMuted))
-			l := p.ShapeText("图片 · "+sh.label, lblSt, max(40, r.W-24))
-			p.Text(l, r.X+(r.W-l.Width)/2, r.Y+(r.H-l.Height)/2, pal.TextMuted)
+			st.paintImageShape(p, r, sh, pal)
 		}
 	}
 }
@@ -221,6 +217,40 @@ func paintCodeLangBadge(p *ui.Painter, card ui.Rect, lang string, pal theme.Pale
 	st := s.Of(s.FontSize(11), s.TextColor(pal.TextMuted))
 	l := p.ShapeText(lang, st, 120)
 	p.Text(l, card.X+card.W-l.Width-12, card.Y+8, pal.TextMuted)
+}
+
+func (st *editorSession) paintImageShape(p *ui.Painter, r ui.Rect, sh laidShape, pal theme.Palette) {
+	var imgSrc ui.ImageSource
+	if sh.imgState == imageReady && st.images != nil && sh.relPath != "" {
+		imgSrc = st.images.resident(sh.relPath)
+	}
+	if imgSrc != nil {
+		p.Clip(r, sh.radius, func() {
+			p.Image(imgSrc, r, ui.Contain)
+		})
+		return
+	}
+	p.Fill(r, sh.color, sh.radius)
+	p.Border(r, sh.color2, 1, sh.radius)
+	innerW := max(40, r.W-24)
+	if sh.imgState == imageLoading || sh.imgState == imageReady {
+		lblSt := s.Of(s.FontSize(theme.FontUISmall), s.TextColor(pal.TextDim))
+		l := p.ShapeText("加载图片…", lblSt, innerW)
+		p.Text(l, r.X+(r.W-l.Width)/2, r.Y+(r.H-l.Height)/2, pal.TextDim)
+		return
+	}
+	titleSt := s.Of(s.FontSize(theme.FontUISmall), s.FontWeight(s.Medium), s.TextColor(pal.TextMuted))
+	subSt := s.Of(s.FontSize(11), s.TextColor(pal.TextDim))
+	tl := p.ShapeText(sh.label, titleSt, innerW)
+	if sh.subLabel == "" {
+		p.Text(tl, r.X+12, r.Y+(r.H-tl.Height)/2, pal.TextMuted)
+		return
+	}
+	sl := p.ShapeText(sh.subLabel, subSt, innerW)
+	totalH := tl.Height + 2 + sl.Height
+	topY := r.Y + max(6, (r.H-totalH)/2)
+	p.Text(tl, r.X+12, topY, pal.TextMuted)
+	p.Text(sl, r.X+12, topY+tl.Height+2, pal.TextDim)
 }
 
 func paintTaskCheckbox(p *ui.Painter, r ui.Rect, checked bool, accent, border s.Color, pal theme.Palette) {

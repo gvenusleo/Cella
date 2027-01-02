@@ -11,11 +11,15 @@ type PaneLayout struct {
 	Rect Rect
 }
 
-// DividerLayout 描述两个相邻可见分支之间可拖动的分割间隙，仅暴露只读 SplitID。
+// DividerLayout 描述两个相邻可见分支之间可拖动的分割间隙，暴露只读 SplitID、父区几何与当前生效比例范围。
 type DividerLayout struct {
-	SplitID SplitID
-	Axis    Axis
-	Rect    Rect
+	SplitID  SplitID
+	Axis     Axis
+	Rect     Rect
+	Area     Rect
+	Share    float32 // 当前实际渲染比例（已按最小宽高钳制，消除拖动死区）
+	MinShare float32
+	MaxShare float32
 }
 
 // LayoutResult 保存某次布局计算的结果：可见窗格、可拖动分割线及因窄屏暂时隐藏的窗格。
@@ -127,12 +131,22 @@ func (w *Workspace) layoutNode(node PaneNode, area Rect, gap float32, metrics ma
 			avail := area.W - gap
 			firstW := splitSpan(avail, share, m1.minW, m2.minW, MinSplitWidth, m2.hasActive)
 			secondW := avail - firstW
+			minS, maxS := effectiveShareBounds(avail, m1.minW, m2.minW, MinSplitWidth, m2.hasActive)
+			effShare := clamp32(firstW/max(1, avail), minS, maxS)
 
 			firstRect := Rect{X: area.X, Y: area.Y, W: firstW, H: area.H}
 			divRect := Rect{X: area.X + firstW, Y: area.Y, W: gap, H: area.H}
 			secondRect := Rect{X: area.X + firstW + gap, Y: area.Y, W: secondW, H: area.H}
 
-			res.Dividers = append(res.Dividers, DividerLayout{SplitID: n.ID, Axis: n.Axis, Rect: divRect})
+			res.Dividers = append(res.Dividers, DividerLayout{
+				SplitID:  n.ID,
+				Axis:     n.Axis,
+				Rect:     divRect,
+				Area:     area,
+				Share:    effShare,
+				MinShare: minS,
+				MaxShare: maxS,
+			})
 			w.layoutNode(n.First, firstRect, gap, metrics, res)
 			w.layoutNode(n.Second, secondRect, gap, metrics, res)
 			return
@@ -141,12 +155,22 @@ func (w *Workspace) layoutNode(node PaneNode, area Rect, gap float32, metrics ma
 		avail := area.H - gap
 		firstH := splitSpan(avail, share, m1.minH, m2.minH, MinSplitHeight, m2.hasActive)
 		secondH := avail - firstH
+		minS, maxS := effectiveShareBounds(avail, m1.minH, m2.minH, MinSplitHeight, m2.hasActive)
+		effShare := clamp32(firstH/max(1, avail), minS, maxS)
 
 		firstRect := Rect{X: area.X, Y: area.Y, W: area.W, H: firstH}
 		divRect := Rect{X: area.X, Y: area.Y + firstH, W: area.W, H: gap}
 		secondRect := Rect{X: area.X, Y: area.Y + firstH + gap, W: area.W, H: secondH}
 
-		res.Dividers = append(res.Dividers, DividerLayout{SplitID: n.ID, Axis: n.Axis, Rect: divRect})
+		res.Dividers = append(res.Dividers, DividerLayout{
+			SplitID:  n.ID,
+			Axis:     n.Axis,
+			Rect:     divRect,
+			Area:     area,
+			Share:    effShare,
+			MinShare: minS,
+			MaxShare: maxS,
+		})
 		w.layoutNode(n.First, firstRect, gap, metrics, res)
 		w.layoutNode(n.Second, secondRect, gap, metrics, res)
 	}
@@ -170,6 +194,17 @@ func prioritizedSpan(avail, share, minPri, minOther, leafMin float32) float32 {
 	priNeed := min(minPri, avail-leafMin)
 	hi := max(priNeed, avail-minOther)
 	return clamp32(avail*share, priNeed, hi)
+}
+
+func effectiveShareBounds(avail, minFirst, minSecond, leafMin float32, secondHasActive bool) (float32, float32) {
+	if avail <= 0 {
+		return minSplitShare, maxSplitShare
+	}
+	loSpan := splitSpan(avail, minSplitShare, minFirst, minSecond, leafMin, secondHasActive)
+	hiSpan := splitSpan(avail, maxSplitShare, minFirst, minSecond, leafMin, secondHasActive)
+	lo := clamp32(loSpan/avail, minSplitShare, maxSplitShare)
+	hi := clamp32(hiSpan/avail, lo, maxSplitShare)
+	return lo, hi
 }
 
 func collectPaneIDs(node PaneNode, out *[]PaneID) {

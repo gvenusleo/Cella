@@ -748,3 +748,203 @@ func TestWincStructuredEditingEnterBackspaceTabFormatAndTables(t *testing.T) {
 		t.Fatalf("empty cell extra spaces = (%d,%d,%v), want (1,3,false)", s0, e0, empty)
 	}
 }
+
+func TestTableColumnsAlignAndDelete(t *testing.T) {
+	tbl := "| 名称 | 数值 |\n| ---- | :---: |\n| Alpha | 10 |"
+
+	// 1. 合法单元格上下文识别（分隔行返回 false，表头/数据行返回准确行列与对齐）。
+	if _, ok := markdown.TableCellContext(tbl, strings.Index(tbl, "----")); ok {
+		t.Fatal("expected delimiter row not to produce table cell context")
+	}
+	meta, ok := markdown.TableCellContext(tbl, strings.Index(tbl, "10"))
+	if !ok || meta.Row != 2 || meta.Col != 1 || meta.Cols != 2 || meta.Align != markdown.AlignCenter {
+		t.Fatalf("TableCellContext on col 1 = %+v (ok=%v)", meta, ok)
+	}
+
+	// 2. 右侧插入列、切换对齐（保留连字符数与空白）、再次清除对齐与删除列。
+	withCol, caret, ok := markdown.TableChange(tbl, strings.Index(tbl, "Alpha"), markdown.TableColRight)
+	if !ok {
+		t.Fatal("TableColRight failed")
+	}
+	wantCol := "| 名称 |  | 数值 |\n| ---- | --- | :---: |\n| Alpha |  | 10 |"
+	if withCol != wantCol {
+		t.Fatalf("TableColRight =\n%s\nwant:\n%s", withCol, wantCol)
+	}
+	if m2, ok := markdown.TableCellContext(withCol, caret); !ok || m2.Row != 2 || m2.Col != 1 || m2.Cols != 3 {
+		t.Fatalf("caret after TableColRight = %+v (ok=%v)", m2, ok)
+	}
+
+	aligned, _, ok := markdown.TableChange(tbl, strings.Index(tbl, "Alpha"), markdown.TableAlignRight)
+	if !ok || !strings.Contains(aligned, "| ----: | :---: |") {
+		t.Fatalf("TableAlignRight failed: %q (ok=%v)", aligned, ok)
+	}
+	cleared, _, ok := markdown.TableChange(aligned, strings.Index(aligned, "Alpha"), markdown.TableAlignNone)
+	if !ok || !strings.Contains(cleared, "| ---- | :---: |") {
+		t.Fatalf("TableAlignNone failed: %q (ok=%v)", cleared, ok)
+	}
+
+	deletedCol, _, ok := markdown.TableChange(withCol, caret, markdown.TableDeleteCol)
+	if !ok || deletedCol != tbl {
+		t.Fatalf("TableDeleteCol roundtrip =\n%s\nwant:\n%s", deletedCol, tbl)
+	}
+
+	// 单列表格不允许继续删除列。
+	singleCol := "| 唯一 |\n| --- |\n| 值 |"
+	if _, _, ok := markdown.TableChange(singleCol, strings.Index(singleCol, "值"), markdown.TableDeleteCol); ok {
+		t.Fatal("expected TableDeleteCol on 1-column table to be rejected")
+	}
+
+	// 3. 删除整张表格（含引用块内尾随空行保留逻辑，避免破坏后续引用结构）。
+	doc := "前文\n\n" + tbl + "\n\n后文"
+	tStart := strings.Index(doc, tbl)
+	tEnd := tStart + len(tbl)
+	ds, de, nc, ok := markdown.TableDeleteRange(doc, tStart, tEnd)
+	if !ok {
+		t.Fatal("TableDeleteRange failed on top-level table")
+	}
+	afterDel := doc[:ds] + doc[de:]
+	if afterDel != "前文\n\n后文" || nc != len("前文\n\n") {
+		t.Fatalf("after TableDeleteRange = %q (caret=%d)", afterDel, nc)
+	}
+
+	quoted := "> | A | B |\n> | --- | --- |\n> | 1 | 2 |\n> 后续引用"
+	qEnd := strings.Index(quoted, "\n> 后续引用")
+	qs, qe, _, ok := markdown.TableDeleteRange(quoted, 0, qEnd)
+	if !ok {
+		t.Fatal("TableDeleteRange failed on quoted table")
+	}
+	if got := quoted[:qs] + quoted[qe:]; got != "> 后续引用" {
+		t.Fatalf("quoted table delete = %q, want %q", got, "> 后续引用")
+	}
+	// 当解析器给出的 start 跳过首行 `> ` 落在 `|` 时，仍应吸收首行前缀，不残留 `> > 后续引用`。
+	qs2, qe2, _, ok := markdown.TableDeleteRange(quoted, 2, qEnd)
+	if !ok {
+		t.Fatal("TableDeleteRange with prefixed offset failed")
+	}
+	if got := quoted[:qs2] + quoted[qe2:]; got != "> 后续引用" {
+		t.Fatalf("quoted table delete from offset 2 = %q, want %q", got, "> 后续引用")
+	}
+
+	// 4. 列表缩进内表格改写保留行首缩进、跨列未闭合 `$` 不吞列、无尾竖线反斜杠不转义新竖线。
+	indented := "  | A | B |\n  | --- | --- |\n  | 1 | 2 |"
+	alignedInd, _, ok := markdown.TableChange(indented, strings.Index(indented, "1"), markdown.TableAlignRight)
+	if !ok || !strings.Contains(alignedInd, "\n  | ---: | --- |") {
+		t.Fatalf("indented table align lost indentation: %q (ok=%v)", alignedInd, ok)
+	}
+	mathCross := "| $a | b$ |\n| --- | --- |\n| 1 | 2 |"
+	delMath, _, ok := markdown.TableChange(mathCross, strings.Index(mathCross, "2"), markdown.TableDeleteCol)
+	if !ok || !strings.HasPrefix(delMath, "| $a |\n| --- |\n| 1 |") {
+		t.Fatalf("cross-column $ TableDeleteCol corrupted columns: %q (ok=%v)", delMath, ok)
+	}
+	unpipedBS := "a | b\\\n--- | ---\n1 | 2"
+	addedBS, _, ok := markdown.TableChange(unpipedBS, strings.Index(unpipedBS, "2"), markdown.TableColRight)
+	if !ok || strings.Contains(addedBS, `b\|`) {
+		t.Fatalf("unpiped trailing backslash escaped new pipe: %q (ok=%v)", addedBS, ok)
+	}
+
+	// 无边界竖线的合法 GFM 表格：首列左插与末列右插必须自动补齐边界竖线，保持各行列数一致且光标落在新空列。
+	pipeless := "A | B\n--- | ---\nx | y"
+	plRight, plRCaret, ok := markdown.TableChange(pipeless, strings.Index(pipeless, "y"), markdown.TableColRight)
+	if !ok {
+		t.Fatal("TableColRight on pipe-less table failed")
+	}
+	for i, ln := range strings.Split(plRight, "\n") {
+		if got := len(markdown.SplitTableCellsForCols(ln, 3)); got != 3 {
+			t.Fatalf("pipe-less TableColRight row %d parsed %d cols (want 3): %q", i, got, plRight)
+		}
+	}
+	if m, ok := markdown.TableCellContext(plRight, plRCaret); !ok || m.Row != 2 || m.Col != 2 || m.Cols != 3 {
+		t.Fatalf("pipe-less TableColRight caret meta = %+v (ok=%v), want Row=2 Col=2 Cols=3", m, ok)
+	}
+	plLeft, plLCaret, ok := markdown.TableChange(pipeless, strings.Index(pipeless, "x"), markdown.TableColLeft)
+	if !ok {
+		t.Fatal("TableColLeft on pipe-less table failed")
+	}
+	for i, ln := range strings.Split(plLeft, "\n") {
+		if got := len(markdown.SplitTableCellsForCols(ln, 3)); got != 3 {
+			t.Fatalf("pipe-less TableColLeft row %d parsed %d cols (want 3): %q", i, got, plLeft)
+		}
+	}
+	if m, ok := markdown.TableCellContext(plLeft, plLCaret); !ok || m.Row != 2 || m.Col != 0 || m.Cols != 3 {
+		t.Fatalf("pipe-less TableColLeft caret meta = %+v (ok=%v), want Row=2 Col=0 Cols=3", m, ok)
+	}
+
+	// TableTextChanges 按行生成非重叠变更，使双窗格插入列后另一窗格对未改单元格 "two" 的选区经 MapOffset 保持不变。
+	mapTbl := "| a | b |\n| --- | --- |\n| one | two |"
+	twoStart := strings.Index(mapTbl, "two")
+	twoEnd := twoStart + len("two")
+	mapNext, _, ok := markdown.TableChange(mapTbl, strings.Index(mapTbl, "a"), markdown.TableColRight)
+	if !ok {
+		t.Fatal("TableColRight for MapOffset test failed")
+	}
+	lineChanges := markdown.TableTextChanges(0, mapTbl, mapNext)
+	if len(lineChanges) != 3 {
+		t.Fatalf("expected 3 per-line changes, got %d: %+v", len(lineChanges), lineChanges)
+	}
+	bufMap := text.NewBuffer(mapTbl)
+	txMap, err := text.ApplyChanges(bufMap, lineChanges, text.Caret(0), text.Caret(0), text.MergeNone, time.Now())
+	if err != nil {
+		t.Fatalf("ApplyChanges failed: %v", err)
+	}
+	mappedStart := txMap.MapOffset(twoStart, false)
+	mappedEnd := txMap.MapOffset(twoEnd, false)
+	if got := bufMap.Slice(mappedStart, mappedEnd); got != "two" {
+		t.Fatalf("mapped selection after col insert = [%d,%d) %q, want \"two\" in %q", mappedStart, mappedEnd, got, bufMap.String())
+	}
+
+	// TableChangeEdits 删列：即使两列文本相同（| one | one |）或无边界竖线缩为单列（one | two），
+	// 也按精确列偏移生成独立变更，保留另一窗格在未删列上的选区。
+	for _, tc := range []struct {
+		name      string
+		src       string
+		delTarget string
+		keepText  string
+		keepNth   int
+	}{
+		{"duplicate cells delete col 1", "| a | a |\n| --- | --- |\n| one | one |", "a |", "one", 1},
+		{"pipe-less delete col 1", "a | b\n--- | ---\none | two", "two", "one", 1},
+		{"pipe-less delete col 0", "a | b\n--- | ---\none | two", "one", "two", 1},
+	} {
+		keepStart := strings.Index(tc.src, tc.keepText)
+		if tc.keepNth == 2 {
+			keepStart = strings.LastIndex(tc.src, tc.keepText)
+		}
+		keepEnd := keepStart + len(tc.keepText)
+		delCaret := strings.LastIndex(tc.src, tc.delTarget)
+		if tc.name == "pipe-less delete col 0" {
+			delCaret = strings.Index(tc.src, tc.delTarget)
+		}
+		edits, _, ok := markdown.TableChangeEdits(0, tc.src, delCaret, markdown.TableDeleteCol)
+		if !ok || len(edits) == 0 {
+			t.Fatalf("%s: TableChangeEdits failed", tc.name)
+		}
+		b := text.NewBuffer(tc.src)
+		tx, err := text.ApplyChanges(b, edits, text.Caret(0), text.Caret(0), text.MergeNone, time.Now())
+		if err != nil {
+			t.Fatalf("%s: ApplyChanges failed: %v", tc.name, err)
+		}
+		ms := tx.MapOffset(keepStart, true)
+		me := tx.MapOffset(keepEnd, false)
+		if got := b.Slice(ms, me); got != tc.keepText {
+			t.Fatalf("%s: mapped selection = [%d,%d) %q, want %q in %q", tc.name, ms, me, got, tc.keepText, b.String())
+		}
+	}
+
+	// 5. Markdown 图片链接格式化（路径编码与 alt 清洗）以及展开态独立图片 SourceMap 严格单调。
+	if got := markdown.FormatImageLink("notes/sub/doc.md", "assets/my (1) %#?.png", "[alt]\\`a\nb"); got != "![alta b](../../assets/my%20%281%29%20%25%23%3F.png)" {
+		t.Fatalf("FormatImageLink = %q", got)
+	}
+	if got := markdown.SanitizeImageAlt("[]\\`"); got != "image" {
+		t.Fatalf("SanitizeImageAlt empty fallback = %q", got)
+	}
+	imgSrc := "![pic](assets/a.png)"
+	revealed := markdown.RevealProse(imgSrc, markdown.LeafRange{Kind: markdown.LeafProse, Start: 0, End: len(imgSrc)}, markdown.RevealOptions{
+		Caret:  3,
+		Active: true,
+	})
+	for i := 1; i < len(revealed.Map); i++ {
+		if revealed.Map[i].Source < revealed.Map[i-1].Source {
+			t.Fatalf("revealed image SourceMap regressed at %d: %+v", i, revealed.Map)
+		}
+	}
+}

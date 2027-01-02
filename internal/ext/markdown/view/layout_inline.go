@@ -32,38 +32,9 @@ func buildProseFragment(
 	}
 
 	spans := inlineToSpans(in, env.pal, env.monoFont, fontSize, defCol)
-	// 为行内图片 U+FFFC 预留轻量占位尺寸（完整异步解码在步骤 6 扩展），保证图片 Reveal 下方稳定占位。
-	var imgBoxes []laidShape
-	for i := range spans {
-		if spans[i].Text == markdown.ImageObjectRune {
-			objW := min(width, 320)
-			spans[i].ObjectWidth = objW
-			spans[i].ObjectHeight = imageSlotH
-		}
-	}
-
+	imgObjs := prepareInlineImageObjects(env, in, spans, width, false)
 	l := env.shaper(spans, baseSt, width)
-
-	// 定位 U+FFFC 图片占位框以便绘制克制卡片提示。
-	for _, r := range in.Runs {
-		if !r.Object {
-			continue
-		}
-		rIdx := byteToRuneIndex(in.Text, r.Start)
-		cx, cy, ch := l.CaretAt(ui.TextCaretPosition{Index: rIdx, Affinity: ui.TextDownstream})
-		if ch <= 0 {
-			ch = imageSlotH
-		}
-		label := cmp.Or(r.AltText, r.Dest, "图片")
-		imgBoxes = append(imgBoxes, laidShape{
-			kind:   shapeImageBox,
-			rect:   ui.Rect{X: x + cx, Y: y + cy, W: min(width, 320), H: imageSlotH},
-			radius: theme.RadiusRow,
-			color:  env.pal.GroupBg,
-			color2: env.pal.Border,
-			label:  label,
-		})
-	}
+	imgBoxes := buildInlineImageShapes(env, in, l, imgObjs, x, y)
 
 	return laidFragment{
 		x:              x,
@@ -342,4 +313,120 @@ func safeSliceView(src string, start, end int) string {
 		return ""
 	}
 	return src[start:end]
+}
+
+// resolvedImgObj 记录单个行内 U+FFFC 图片对象在排版阶段的只读查询结果与收敛尺寸。
+type resolvedImgObj struct {
+	run    markdown.Run
+	lookup imageLookup
+	boxW   float32
+	boxH   float32
+}
+
+// prepareInlineImageObjects 以纯只读方式查询行内图片逻辑尺寸并回填到 spans（供正文段落与表格单元格共用）。
+func prepareInlineImageObjects(env *layoutEnv, in markdown.Inline, spans []ui.Span, maxW float32, compact bool) []resolvedImgObj {
+	if len(in.Runs) == 0 || len(spans) == 0 {
+		return nil
+	}
+	var imgObjs []resolvedImgObj
+	spanIdx := 0
+	for _, r := range in.Runs {
+		if r.Start >= r.End || r.End > len(in.Text) {
+			continue
+		}
+		if r.Object && spanIdx < len(spans) {
+			var lk imageLookup
+			if env.images != nil {
+				lk = env.images.peekLayout(env.docPath, r.Dest)
+			} else {
+				lk = imageLookup{state: imageFailed, relPath: r.Dest, errReason: "图片加载不可用"}
+			}
+			var boxW, boxH float32
+			switch {
+			case lk.dispW > 0 && lk.dispH > 0:
+				boxW, boxH = fitImageBox(lk.dispW, lk.dispH, maxW)
+			case lk.state == imageLoading:
+				if compact {
+					boxW = min(maxW, 180)
+					boxH = min(imageSlotH, max(44, boxW*0.6))
+				} else {
+					boxW, boxH = min(maxW, 320), imageSlotH
+				}
+			default:
+				if compact {
+					boxW, boxH = min(maxW, 200), 44
+				} else {
+					boxW, boxH = min(maxW, 360), 56
+				}
+			}
+			spans[spanIdx].ObjectWidth = boxW
+			spans[spanIdx].ObjectHeight = boxH
+			imgObjs = append(imgObjs, resolvedImgObj{
+				run:    r,
+				lookup: lk,
+				boxW:   boxW,
+				boxH:   boxH,
+			})
+		}
+		spanIdx++
+	}
+	return imgObjs
+}
+
+// buildInlineImageShapes 根据预整形布局字形基线坐标生成图片绘制形状（仅携带 relPath，不强持有位图指针）。
+func buildInlineImageShapes(env *layoutEnv, in markdown.Inline, l *ui.TextLayout, imgObjs []resolvedImgObj, x, y float32) []laidShape {
+	if len(imgObjs) == 0 {
+		return nil
+	}
+	imgBoxes := make([]laidShape, 0, len(imgObjs))
+	for _, obj := range imgObjs {
+		rIdx := byteToRuneIndex(in.Text, obj.run.Start)
+		rect := findObjectGlyphRect(l, rIdx, x, y, obj.boxW, obj.boxH)
+		alt := strings.TrimSpace(obj.run.AltText)
+		if alt == "" {
+			alt = cmp.Or(obj.lookup.relPath, strings.TrimSpace(obj.run.Dest), "图片")
+		}
+		sub := obj.lookup.relPath
+		if obj.lookup.errReason != "" {
+			if sub != "" {
+				sub = sub + " · " + obj.lookup.errReason
+			} else {
+				sub = obj.lookup.errReason
+			}
+		}
+		imgBoxes = append(imgBoxes, laidShape{
+			kind:       shapeImageBox,
+			rect:       rect,
+			radius:     imageCornerRadius,
+			color:      env.pal.GroupBg,
+			color2:     env.pal.Border,
+			label:      alt,
+			subLabel:   sub,
+			relPath:    obj.lookup.relPath,
+			imgState:   obj.lookup.state,
+			imgMetaGen: obj.lookup.metaGen,
+		})
+	}
+	return imgBoxes
+}
+
+// findObjectGlyphRect 从预整形布局中定位指定 rune 索引的 U+FFFC 对象字形矩形（对象站在基线 g.Y 之上）。
+func findObjectGlyphRect(l *ui.TextLayout, runeIdx int, ox, oy, w, h float32) ui.Rect {
+	if l != nil {
+		for _, line := range l.Lines {
+			for _, g := range line.Glyphs {
+				if g.Object && g.Cluster == runeIdx {
+					return ui.Rect{
+						X: ox + g.X,
+						Y: oy + g.Y - h,
+						W: w,
+						H: h,
+					}
+				}
+			}
+		}
+		cx, cy, _ := l.CaretAt(ui.TextCaretPosition{Index: runeIdx, Affinity: ui.TextDownstream})
+		return ui.Rect{X: ox + cx, Y: oy + cy, W: w, H: h}
+	}
+	return ui.Rect{X: ox, Y: oy, W: w, H: h}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,6 +15,8 @@ import (
 	"cella/internal/core/config"
 	"cella/internal/core/text"
 	"cella/internal/core/vault"
+	"cella/internal/core/workspace"
+	"cella/internal/ext/markdown"
 )
 
 type testHost struct {
@@ -616,4 +619,362 @@ func TestFineGrainedChangesUndoRedoAndComposingPausesAutoSave(t *testing.T) {
 	close(releaseSave)
 	// 保存回执到达后必须触发延迟对账，识别到外部修改并静默重载 "external tail"。
 	host.drainUntil(t, func() bool { return !sess.Saving && sess.Buf.String() == "external tail" })
+}
+
+func TestPasteImageAndMultiPaneLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "notes", "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "notes", "sub", "guide.md"), []byte("# 指南\n\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "other.md"), []byte("# 另一篇\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	host := newTestHost()
+	ctrl := app.NewController(host, app.Options{
+		RegistryPath:  filepath.Join(t.TempDir(), "vaults.json"),
+		AutoSaveDelay: time.Hour,
+	})
+	if err := ctrl.ExtRegistry().Register(markdown.NewExtension()); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.ExtRegistry().Enable(t.Context(), markdown.ExtensionID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ctrl.RequestQuit(true) })
+	ctrl.Dispatch(app.OpenVaultCmd{Dir: dir})
+	host.drainUntil(t, func() bool { return len(ctrl.Tree()) > 0 })
+
+	ctrl.Dispatch(app.OpenDocCmd{DocPath: "notes/sub/guide.md"})
+	host.drainUntil(t, func() bool { return ctrl.Session("notes/sub/guide.md") != nil })
+	sess := ctrl.Session("notes/sub/guide.md")
+
+	// 1. 粘贴图片：独占落盘至 assets/，子目录文档生成 ../../assets/... 相对路径，且支持单步撤销。
+	endPos := sess.Buf.Len()
+	ctrl.Dispatch(app.PasteImageCmd{
+		PaneID:            ctrl.Workspace().ActivePane,
+		DocPath:           "notes/sub/guide.md",
+		SessionID:         sess.ID,
+		ExpectedRev:       sess.Buf.Revision(),
+		HasExpectedRev:    true,
+		ExpectedReloadGen: sess.ReloadGen,
+		Sel:               text.Caret(endPos),
+		Ext:               "png",
+		Data:              []byte("\x89PNG\r\n\x1a\nfake-image"),
+		FormatLink: func(docPath, savedPath string) string {
+			return markdown.FormatImageLink(docPath, savedPath, "架构图")
+		},
+	})
+	host.drainUntil(t, func() bool { return strings.Contains(sess.Buf.String(), "![架构图](../../assets/") })
+	pastedText := sess.Buf.String()
+	// 单步撤销应完整移除插入的 Markdown 图片语法。
+	ctrl.Dispatch(app.UndoDocCmd{OriginPaneID: ctrl.Workspace().ActivePane, DocPath: "notes/sub/guide.md"})
+	if sess.Buf.String() != "# 指南\n\n" {
+		t.Fatalf("undo after PasteImageCmd = %q, want original", sess.Buf.String())
+	}
+	ctrl.Dispatch(app.RedoDocCmd{OriginPaneID: ctrl.Workspace().ActivePane, DocPath: "notes/sub/guide.md"})
+	if sess.Buf.String() != pastedText {
+		t.Fatalf("redo after PasteImageCmd = %q, want %q", sess.Buf.String(), pastedText)
+	}
+
+	// 2. 过期的 ExpectedRev 不得把图片语法错插到已变动正文中，且已保存的附件保留并给 Toast。
+	staleRev := sess.Buf.Revision()
+	ctrl.Dispatch(app.ApplyDocChangesCmd{
+		OriginPaneID: ctrl.Workspace().ActivePane,
+		DocPath:      "notes/sub/guide.md",
+		Changes:      []text.Change{{Start: sess.Buf.Len(), End: sess.Buf.Len(), Insert: "\n新输入"}},
+		BeforeSel:    text.Caret(sess.Buf.Len()),
+		AfterSel:     text.Caret(sess.Buf.Len() + len("\n新输入")),
+		Merge:        text.MergeNone,
+	})
+	beforeStale := sess.Buf.String()
+	ctrl.Dispatch(app.PasteImageCmd{
+		PaneID:            ctrl.Workspace().ActivePane,
+		DocPath:           "notes/sub/guide.md",
+		SessionID:         sess.ID,
+		ExpectedRev:       staleRev,
+		HasExpectedRev:    true,
+		ExpectedReloadGen: sess.ReloadGen,
+		Sel:               text.Caret(0),
+		Ext:               "png",
+		Data:              []byte("\x89PNG\r\n\x1a\nstale"),
+		FormatLink: func(docPath, savedPath string) string {
+			return markdown.FormatImageLink(docPath, savedPath, "stale")
+		},
+	})
+	host.drainUntil(t, func() bool {
+		host.mu.Lock()
+		defer host.mu.Unlock()
+		return len(host.toasts) > 0
+	})
+	if sess.Buf.String() != beforeStale {
+		t.Fatalf("stale PasteImageCmd mutated buffer: %q", sess.Buf.String())
+	}
+
+	// 2b. 显式 ExpectedRev=0（HasExpectedRev=true）不得在文档已修改（rev>0）时被静默覆盖，
+	//     且外部重载后新 Buffer 修订归零时，旧 ReloadGen 的粘贴回执必须被拒绝。
+	host.mu.Lock()
+	toastCountBefore := len(host.toasts)
+	host.mu.Unlock()
+	ctrl.Dispatch(app.PasteImageCmd{
+		PaneID:            ctrl.Workspace().ActivePane,
+		DocPath:           "notes/sub/guide.md",
+		SessionID:         sess.ID,
+		ExpectedRev:       0,
+		HasExpectedRev:    true,
+		ExpectedReloadGen: sess.ReloadGen,
+		Sel:               text.Caret(0),
+		Ext:               "png",
+		Data:              []byte("\x89PNG\r\n\x1a\nrev0-stale"),
+		FormatLink: func(docPath, savedPath string) string {
+			return markdown.FormatImageLink(docPath, savedPath, "rev0")
+		},
+	})
+	host.drainUntil(t, func() bool {
+		host.mu.Lock()
+		defer host.mu.Unlock()
+		return len(host.toasts) > toastCountBefore
+	})
+	if sess.Buf.String() != beforeStale {
+		t.Fatalf("ExpectedRev=0 stale paste mutated buffer: %q", sess.Buf.String())
+	}
+	// 同会话连续两次快速 PasteImageCmd 单飞门禁：第二次在途被忽略，只多落盘 1 个附件。
+	assetsBefore, _ := filepath.Glob(filepath.Join(dir, "assets", "*.png"))
+	ctrl.Dispatch(app.PasteImageCmd{
+		PaneID:            ctrl.Workspace().ActivePane,
+		DocPath:           "notes/sub/guide.md",
+		SessionID:         sess.ID,
+		ExpectedRev:       sess.Buf.Revision(),
+		HasExpectedRev:    true,
+		ExpectedReloadGen: sess.ReloadGen,
+		Sel:               text.Caret(sess.Buf.Len()),
+		Ext:               "png",
+		Data:              []byte("\x89PNG\r\n\x1a\nsingle1"),
+		FormatLink: func(docPath, savedPath string) string {
+			return markdown.FormatImageLink(docPath, savedPath, "single1")
+		},
+	})
+	ctrl.Dispatch(app.PasteImageCmd{
+		PaneID:            ctrl.Workspace().ActivePane,
+		DocPath:           "notes/sub/guide.md",
+		SessionID:         sess.ID,
+		ExpectedRev:       sess.Buf.Revision(),
+		HasExpectedRev:    true,
+		ExpectedReloadGen: sess.ReloadGen,
+		Sel:               text.Caret(sess.Buf.Len()),
+		Ext:               "png",
+		Data:              []byte("\x89PNG\r\n\x1a\nsingle2"),
+		FormatLink: func(docPath, savedPath string) string {
+			return markdown.FormatImageLink(docPath, savedPath, "single2")
+		},
+	})
+	host.drainUntil(t, func() bool { return strings.Contains(sess.Buf.String(), "![single1]") })
+	ctrl.WaitBackground()
+	assetsAfter, _ := filepath.Glob(filepath.Join(dir, "assets", "*.png"))
+	if len(assetsAfter) != len(assetsBefore)+1 {
+		t.Fatalf("single-flight paste created %d files, want +1", len(assetsAfter)-len(assetsBefore))
+	}
+	// 外部静默重载使 Revision 归零但 ReloadGen 递增：旧 ReloadGen 回执必须拒绝插入。
+	oldReloadGen := sess.ReloadGen
+	ctrl.Dispatch(app.SaveDocCmd{DocPath: "notes/sub/guide.md"})
+	host.drainUntil(t, func() bool { return !sess.Dirty() })
+	if err := os.WriteFile(filepath.Join(dir, "notes", "sub", "guide.md"), []byte("# 重载正文\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctrl.Apply(app.WatchBatchEvent{
+		VaultGen: ctrl.VaultGen(),
+		Changes:  []app.WatchChange{{Op: app.WatchWrite, Path: "notes/sub/guide.md"}},
+	})
+	host.drainUntil(t, func() bool { return sess.ReloadGen > oldReloadGen })
+	ctrl.Apply(app.ImagePastedEvent{
+		VaultGen:          ctrl.VaultGen(),
+		PaneID:            ctrl.Workspace().ActivePane,
+		DocPath:           "notes/sub/guide.md",
+		SessionID:         sess.ID,
+		ExpectedRev:       0,
+		ExpectedReloadGen: oldReloadGen,
+		Sel:               text.Caret(0),
+		SavedPath:         "assets/aba.png",
+		FormatLink: func(docPath, savedPath string) string {
+			return markdown.FormatImageLink(docPath, savedPath, "aba")
+		},
+	})
+	if sess.Buf.String() != "# 重载正文\n" {
+		t.Fatalf("stale ReloadGen ImagePastedEvent mutated reloaded doc: %q", sess.Buf.String())
+	}
+
+	// 3. 多窗格拆分：空间不足拒绝并提示；空间充足拆出右窗格并支持同文档独立 WYSIWYG/Source 视图态。
+	pane1 := ctrl.Workspace().ActivePane
+	ctrl.Dispatch(app.SplitPaneCmd{
+		AtPane:   pane1,
+		Axis:     workspace.AxisHorizontal,
+		ContentW: 500, // < 300*2 + 6
+		ContentH: 600,
+	})
+	if len(ctrl.Workspace().Leaves()) != 1 {
+		t.Fatalf("expected narrow split rejected, got %d panes", len(ctrl.Workspace().Leaves()))
+	}
+
+	ctrl.Dispatch(app.SplitPaneCmd{
+		AtPane:   pane1,
+		Axis:     workspace.AxisHorizontal,
+		ContentW: 900,
+		ContentH: 600,
+	})
+	if len(ctrl.Workspace().Leaves()) != 2 {
+		t.Fatalf("expected 2 panes after split, got %d", len(ctrl.Workspace().Leaves()))
+	}
+	pane2 := ctrl.Workspace().ActivePane
+	if pane2 == pane1 {
+		t.Fatal("expected split to focus new pane")
+	}
+
+	// 仅在 pane2 切换源码模式，pane1 保持所见即所得，两者共享同一 DocSession。
+	ctrl.Dispatch(app.ToggleViewModeCmd{PaneID: pane2})
+	if got := ctrl.Workspace().FindPane(pane1).ActiveTab().ViewMode; got == "source" {
+		t.Fatalf("pane1 viewMode leaked source: %q", got)
+	}
+	if got := ctrl.Workspace().FindPane(pane2).ActiveTab().ViewMode; got != "source" {
+		t.Fatalf("pane2 viewMode = %q, want source", got)
+	}
+
+	// 4. 关闭双窗格中其中一个窗格的脏文档标签：因另一窗格仍持有该文档，不触发落盘确认弹窗且保留会话，
+	//    同时空窗格自动折叠回单窗格。
+	ctrl.Dispatch(app.EditDocTextCmd{DocPath: "notes/sub/guide.md", NewText: "# 重载正文\n本地未保存修改"})
+	p2Tab := ctrl.Workspace().FindPane(pane2).ActiveTab().ID
+	ctrl.Dispatch(app.CloseTabCmd{PaneID: pane2, TabID: p2Tab})
+	if ctrl.ActivePrompt() != nil || len(ctrl.Workspace().Leaves()) != 1 {
+		t.Fatalf("expected non-last tab of dirty doc to close silently and collapse pane: prompt=%v panes=%d",
+			ctrl.ActivePrompt(), len(ctrl.Workspace().Leaves()))
+	}
+	if ctrl.Session("notes/sub/guide.md") == nil || !ctrl.Session("notes/sub/guide.md").Dirty() {
+		t.Fatal("expected shared dirty session to stay alive while remaining pane holds it")
+	}
+
+	// 5. 窄窗 `[A | B]` 拖走单标签窗格重组为 `[B | A]`（SplitMoveTabCmd 折叠源窗格后验证空间）。
+	ctrl.Dispatch(app.OpenDocCmd{PaneID: pane1, DocPath: "other.md"})
+	host.drainUntil(t, func() bool { return ctrl.Session("other.md") != nil })
+	ctrl.Dispatch(app.SplitPaneCmd{
+		AtPane:         pane1,
+		Axis:           workspace.AxisHorizontal,
+		InitialDocPath: "other.md",
+		ContentW:       700,
+		ContentH:       600,
+	})
+	paneB := ctrl.Workspace().ActivePane
+	tabB := ctrl.Workspace().FindPane(paneB).ActiveTab().ID
+	ctrl.Dispatch(app.SplitMoveTabCmd{
+		FromPane: paneB,
+		TabID:    tabB,
+		AtPane:   pane1,
+		Axis:     workspace.AxisHorizontal,
+		Before:   true,
+		ContentW: 700, // 仅够两栏，若未在候选验证前折叠 paneB 会误判为三栏过窄
+		ContentH: 600,
+	})
+	leaves := ctrl.Workspace().Leaves()
+	if len(leaves) != 2 || leaves[0].ActiveTab().DocPath != "other.md" {
+		t.Fatalf("expected SplitMoveTabCmd to reorder single-tab pane to left in 700 DIP width, leaves=%d first=%v",
+			len(leaves), leaves[0].ActiveTab())
+	}
+
+	// 6. 脏文档重命名期间并发收到旧路径删除监听事件，不得陷入 ConflictDeleted。
+	ctrl.Dispatch(app.EditDocTextCmd{DocPath: "other.md", NewText: "dirty-before-rename"})
+	ctrl.Dispatch(app.RenameOrMoveCmd{OldPath: "other.md", NewPath: "renamed.md"})
+	ctrl.Apply(app.WatchBatchEvent{
+		VaultGen: ctrl.VaultGen(),
+		Changes:  []app.WatchChange{{Op: app.WatchRemove, Path: "other.md"}},
+	})
+	host.drainUntil(t, func() bool { return ctrl.Session("renamed.md") != nil })
+	ctrl.WaitBackground()
+	for {
+		select {
+		case fn := <-host.posts:
+			fn()
+		default:
+			goto drainedRename
+		}
+	}
+drainedRename:
+	if rs := ctrl.Session("renamed.md"); rs == nil || rs.Conflict != app.ConflictNone {
+		t.Fatalf("dirty rename + concurrent watch event left unexpected conflict: %+v", rs)
+	}
+
+	// 6b. 干净文档重命名锁定期间收到真实外部改写通知，重命名完成后必须按新路径补核并刷新内存正文。
+	if err := os.WriteFile(filepath.Join(dir, "ext-rename.md"), []byte("original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctrl.Dispatch(app.OpenDocCmd{DocPath: "ext-rename.md"})
+	host.drainUntil(t, func() bool { return ctrl.Session("ext-rename.md") != nil })
+	if err := os.WriteFile(filepath.Join(dir, "ext-rename.md"), []byte("external"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctrl.Dispatch(app.RenameOrMoveCmd{OldPath: "ext-rename.md", NewPath: "ext-moved.md"})
+	// 锁定期间模拟监听通知到达原路径。
+	ctrl.Apply(app.WatchBatchEvent{
+		VaultGen: ctrl.VaultGen(),
+		Changes:  []app.WatchChange{{Op: app.WatchWrite, Path: "ext-rename.md"}},
+	})
+	host.drainUntil(t, func() bool {
+		ms := ctrl.Session("ext-moved.md")
+		return ms != nil && ms.Buf != nil && ms.Buf.String() == "external"
+	})
+	if ms := ctrl.Session("ext-moved.md"); ms.Conflict != app.ConflictNone || ms.Dirty() {
+		t.Fatalf("post-rename watch reconciliation left dirty=%v conflict=%v", ms.Dirty(), ms.Conflict)
+	}
+
+	// 6c. 目录重命名期间仅收到目录级事件与新路径写入事件（未命中旧路径会话），迁移完成后仍必须对子文档补核并刷新内存正文。
+	if err := os.MkdirAll(filepath.Join(dir, "dirmove"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "dirmove", "child.md"), []byte("original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctrl.Dispatch(app.OpenDocCmd{DocPath: "dirmove/child.md"})
+	host.drainUntil(t, func() bool { return ctrl.Session("dirmove/child.md") != nil })
+	if err := os.WriteFile(filepath.Join(dir, "dirmove", "child.md"), []byte("external-dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctrl.Dispatch(app.RenameOrMoveCmd{OldPath: "dirmove", NewPath: "dirmoved"})
+	// 仅上报目录重命名与新路径写入，模拟系统先落盘后回执前事件按新路径到达。
+	ctrl.Apply(app.WatchBatchEvent{
+		VaultGen: ctrl.VaultGen(),
+		Changes: []app.WatchChange{
+			{Op: app.WatchRename, Path: "dirmoved", OldPath: "dirmove", IsDir: true},
+			{Op: app.WatchWrite, Path: "dirmoved/child.md"},
+		},
+	})
+	host.drainUntil(t, func() bool {
+		cs := ctrl.Session("dirmoved/child.md")
+		return cs != nil && cs.Buf != nil && cs.Buf.String() == "external-dir"
+	})
+	if cs := ctrl.Session("dirmoved/child.md"); cs.Conflict != app.ConflictNone || cs.Dirty() {
+		t.Fatalf("post-dir-rename reconciliation left dirty=%v conflict=%v", cs.Dirty(), cs.Conflict)
+	}
+
+	// 7. 废纸篓删除非活动窗格中正在显示的文档后，该窗格的接替标签必须自动加载会话。
+	if err := os.WriteFile(filepath.Join(dir, "backup.md"), []byte("backup body"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	inactivePane := ctrl.Workspace().Leaves()[1].ID
+	if inactivePane == ctrl.Workspace().ActivePane {
+		inactivePane = ctrl.Workspace().Leaves()[0].ID
+	}
+	ctrl.Dispatch(app.OpenDocCmd{PaneID: inactivePane, DocPath: "backup.md"})
+	ctrl.Dispatch(app.OpenDocCmd{PaneID: inactivePane, DocPath: "renamed.md"})
+	host.drainUntil(t, func() bool { return ctrl.Session("backup.md") != nil })
+	// 切回另一窗格作为活动窗格，再直接删掉 inactivePane 的活动文档 renamed.md。
+	otherPane := ctrl.Workspace().Leaves()[0].ID
+	if otherPane == inactivePane {
+		otherPane = ctrl.Workspace().Leaves()[1].ID
+	}
+	ctrl.Dispatch(app.FocusPaneCmd{PaneID: otherPane})
+	ctrl.Dispatch(app.TrashDocCmd{DocPath: "renamed.md"})
+	host.drainUntil(t, func() bool { return ctrl.Session("renamed.md") == nil })
+	if p := ctrl.Workspace().FindPane(inactivePane); p != nil && p.ActiveTab() != nil {
+		succPath := p.ActiveTab().DocPath
+		host.drainUntil(t, func() bool { return ctrl.Session(succPath) != nil })
+	}
 }

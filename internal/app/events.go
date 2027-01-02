@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cella/internal/core/text"
 	"cella/internal/core/vault"
 	"cella/internal/core/workspace"
 )
@@ -133,6 +134,22 @@ type WatchErrorEvent struct {
 }
 
 func (WatchErrorEvent) isEvent() {}
+
+// ImagePastedEvent 携带粘贴图片异步落盘结果，由主线程校验代际、重载代次与版本后插入链接语法。
+type ImagePastedEvent struct {
+	VaultGen          uint64
+	PaneID            workspace.PaneID
+	DocPath           string
+	SessionID         SessionID
+	ExpectedRev       uint64
+	ExpectedReloadGen uint64
+	Sel               text.Selection
+	FormatLink        func(docPath, savedPath string) string
+	SavedPath         string
+	Err               error
+}
+
+func (ImagePastedEvent) isEvent() {}
 
 // FileOpKind 标识 Vault 文件系统操作种类。
 type FileOpKind uint8

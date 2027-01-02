@@ -66,11 +66,19 @@ const (
 	SplitAxisVertical   SplitAxis = "vertical"
 )
 
+// ViewMode 表示标签页的视图呈现模式（如所见即所得与纯源码），支持双态扩展按标签持久化。
+type ViewMode string
+
+const (
+	ViewModeWYSIWYG ViewMode = ""
+	ViewModeSource  ViewMode = "source"
+)
+
 // TabState 表示单个标签在持久化状态中的路径与窗格独立视图态。
 type TabState struct {
-	DocPath  string  `json:"path"`
-	ViewMode string  `json:"viewMode,omitempty"` // "wysiwyg" | "source"
-	ScrollY  float32 `json:"scrollY,omitzero"`
+	DocPath  string   `json:"path"`
+	ViewMode ViewMode `json:"viewMode,omitempty"` // "" / "wysiwyg" | "source"
+	ScrollY  float32  `json:"scrollY,omitzero"`
 }
 
 // PaneState 表示可持久化至 .cella/state.json 的递归窗格树节点。
@@ -88,7 +96,7 @@ type PaneState struct {
 type Tab struct {
 	ID       TabID
 	DocPath  string
-	ViewMode string
+	ViewMode ViewMode
 	ScrollY  float32
 }
 
@@ -419,6 +427,99 @@ func (w *Workspace) Split(atPane PaneID, axis Axis, before bool, initialDocPath 
 	w.Root = candidateRoot
 	w.ActivePane = newLeaf.ID
 	return newLeaf.ID, nil
+}
+
+// SplitMoveTab 将 fromPane 中的 tabID 拆出至 atPane 的指定方向新窗格并激活新窗格。
+// 若 fromPane 仅剩该标签，则在候选布局验证阶段先折叠 fromPane 再校验空间约束，
+// 从而支持窄窗下将 `[A | B]` 拖拽重组为 `[B | A]` 或 `[B / A]`，拒绝时原树零改动。
+func (w *Workspace) SplitMoveTab(fromPane PaneID, tabID TabID, atPane PaneID, axis Axis, before bool, totalW, totalH, gap float32) (PaneID, error) {
+	src := w.FindPane(fromPane)
+	at := w.FindPane(atPane)
+	if src == nil || at == nil {
+		return 0, ErrPaneNotFound
+	}
+	srcIdx := slices.IndexFunc(src.Tabs, func(t Tab) bool { return t.ID == tabID })
+	if srcIdx < 0 {
+		return 0, ErrPaneNotFound
+	}
+	// 单标签窗格拖向自身边缘属于无意义自拆，直接忽略。
+	if fromPane == atPane && len(src.Tabs) <= 1 {
+		return 0, ErrTooNarrow
+	}
+	if !isFinite32(gap) || gap <= 0 {
+		gap = DefaultIslandGap
+	}
+
+	beforeLayout := w.ComputeLayout(totalW, totalH, gap)
+	if _, ok := beforeLayout.RectOf(atPane); !ok {
+		return 0, ErrTooNarrow
+	}
+
+	baseRoot := w.Root
+	collapsingSrc := fromPane != atPane && len(src.Tabs) == 1
+	if collapsingSrc {
+		nextRoot, removed := withoutLeafNode(baseRoot, fromPane)
+		if !removed {
+			return 0, ErrPaneNotFound
+		}
+		baseRoot = nextRoot
+	}
+
+	newLeaf := &LeafPane{ID: w.nextPane, Active: -1}
+	candidateRoot, splitDone := withSplitNode(baseRoot, atPane, w.nextSplit, axis, before, newLeaf)
+	if !splitDone {
+		return 0, ErrPaneNotFound
+	}
+	candidate := Workspace{Root: candidateRoot, ActivePane: newLeaf.ID}
+	afterLayout := candidate.ComputeLayout(totalW, totalH, gap)
+
+	_, hasAt := afterLayout.RectOf(atPane)
+	_, hasNew := afterLayout.RectOf(newLeaf.ID)
+	if !hasAt || !hasNew || len(afterLayout.Hidden) > len(beforeLayout.Hidden) {
+		return 0, ErrTooNarrow
+	}
+
+	moved := src.Tabs[srcIdx]
+	w.nextPane++
+	w.nextSplit++
+	newLeaf.Tabs = []Tab{moved}
+	newLeaf.Active = 0
+
+	if !collapsingSrc {
+		src.Tabs = slices.Delete(src.Tabs, srcIdx, srcIdx+1)
+		switch {
+		case len(src.Tabs) == 0:
+			src.Active = -1
+		case src.Active > srcIdx:
+			src.Active--
+		case src.Active >= len(src.Tabs):
+			src.Active = len(src.Tabs) - 1
+		}
+	}
+
+	w.Root = candidateRoot
+	w.ActivePane = newLeaf.ID
+	return newLeaf.ID, nil
+}
+
+func withoutLeafNode(node PaneNode, target PaneID) (PaneNode, bool) {
+	s, ok := node.(*SplitPane)
+	if !ok {
+		return node, false
+	}
+	if leaf, ok := s.First.(*LeafPane); ok && leaf.ID == target {
+		return s.Second, true
+	}
+	if leaf, ok := s.Second.(*LeafPane); ok && leaf.ID == target {
+		return s.First, true
+	}
+	if nextFirst, removed := withoutLeafNode(s.First, target); removed {
+		return &SplitPane{ID: s.ID, Axis: s.Axis, Share: s.Share, First: nextFirst, Second: s.Second}, true
+	}
+	if nextSecond, removed := withoutLeafNode(s.Second, target); removed {
+		return &SplitPane{ID: s.ID, Axis: s.Axis, Share: s.Share, First: s.First, Second: nextSecond}, true
+	}
+	return node, false
 }
 
 func withSplitNode(node PaneNode, at PaneID, splitID SplitID, axis Axis, before bool, newLeaf *LeafPane) (PaneNode, bool) {

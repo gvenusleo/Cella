@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"slices"
 
 	"cella/internal/app"
@@ -10,105 +11,209 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// renderContentIsland 渲染与侧栏岛齐平的无外框内容圆角岛（docs/ui.md §2.1 & §5.2）。
-func renderContentIsland(proj *Projection, titleBar ui.Reader[ui.TitleBar], sidebarSlotW *ui.Memo[float32]) {
-	ui.Column().Style(
-		s.Grow(1),
-		s.MinWidth(0),
-		s.Height(s.Fill),
-		s.Radius(theme.RadiusIsland),
-		s.Background(s.Palette.Surface),
-	).Children(func() {
-		renderContentTopBar(proj, titleBar, sidebarSlotW)
-		renderStatusBanners(proj)
-		renderDocumentArea(proj)
-	})
+// renderPaneIsland 渲染单个独立的内容圆角岛（10 DIP 圆角，无外框，docs/ui.md §2.1 & §5.2）。
+func renderPaneIsland(
+	proj *Projection,
+	pp *PaneProjection,
+	layoutMemo *ui.Memo[workspace.LayoutResult],
+	winSize ui.Reader[ui.Size],
+	titleBar ui.Reader[ui.TitleBar],
+	sidebarSlotW *ui.Memo[float32],
+) {
+	ui.Column().
+		OnPointer(func(ev ui.PointerEvent) {
+			if ev.Kind == ui.PointerPress && proj.ActivePaneID.Peek() != pp.ID {
+				proj.Ctrl.Dispatch(app.FocusPaneCmd{PaneID: pp.ID})
+			}
+		}).
+		Style(
+			s.Position(s.Absolute),
+			s.Radius(theme.RadiusIsland),
+			s.Background(s.Palette.Surface),
+			s.Overflow(s.Clip),
+			s.Dynamic(func() s.Attr {
+				r, ok := layoutMemo.Get().RectOf(pp.ID)
+				if !ok {
+					return s.Of(s.Width(0), s.Height(0))
+				}
+				return s.Of(s.Left(r.X), s.Top(r.Y), s.Width(r.W), s.Height(r.H))
+			}),
+		).
+		Children(func() {
+			renderPaneTopBar(proj, pp, layoutMemo, winSize, titleBar, sidebarSlotW)
+			renderPaneStatusBanners(proj, pp, layoutMemo)
+			renderPaneDocumentArea(proj, pp)
+		})
 }
 
-func renderContentTopBar(proj *Projection, titleBar ui.Reader[ui.TitleBar], sidebarSlotW *ui.Memo[float32]) {
+func renderPaneTopBar(
+	proj *Projection,
+	pp *PaneProjection,
+	layoutMemo *ui.Memo[workspace.LayoutResult],
+	winSize ui.Reader[ui.Size],
+	titleBar ui.Reader[ui.TitleBar],
+	sidebarSlotW *ui.Memo[float32],
+) {
 	c := ui.Current()
 	suppressTabChange := false
+	var topBarEl ui.Element
+	var listEl ui.Element
+	tabEls := make(map[workspace.TabID]ui.Element)
+	insertBarX := ui.NewSignal(float32(-1))
+
+	computeTabInsertPos := func(at ui.Point) (int, float32) {
+		items := pp.Tabs.Peek()
+		topB := topBarEl.Bounds()
+		listB := listEl.Bounds()
+		clampBarX := func(x float32) float32 {
+			if listB.W > 0 {
+				lo := max(float32(2), listB.X-topB.X)
+				hi := max(lo, listB.X+listB.W-topB.X-2)
+				return min(max(x, lo), hi)
+			}
+			return max(2, x)
+		}
+		if len(items) == 0 {
+			return 0, clampBarX(theme.TabInset)
+		}
+		var lastRight float32
+		foundAny := false
+		for i, item := range items {
+			el, ok := tabEls[item.ID]
+			if !ok || !el.Valid() {
+				continue
+			}
+			b := el.Bounds()
+			if b.W <= 0 {
+				continue
+			}
+			// 标签栏横向滚动溢出时跳过完全被视口裁切的离屏标签，并把指示线钳制在标签列表可视范围内。
+			if listB.W > 0 && (b.X+b.W <= listB.X+1 || b.X >= listB.X+listB.W-1) {
+				continue
+			}
+			foundAny = true
+			lastRight = b.X + b.W
+			if at.X < b.X+b.W/2 {
+				return i, clampBarX(b.X - topB.X - theme.TabGap/2 - 1)
+			}
+		}
+		if !foundAny {
+			return len(items), clampBarX(theme.TabInset)
+		}
+		return len(items), clampBarX(lastRight - topB.X + theme.TabGap/2)
+	}
+
 	// 顶栏与正文共享 card 底色，下方不绘制横贯分隔线，使写作视野浑然一体（参考 Winc）。
-	ui.Row().Style(
-		s.Width(s.Fill),
-		s.Height(theme.TopBarHeight),
-		s.NoShrink(true),
-		s.Align(s.Center),
-		s.Gap(theme.TabGap),
-		s.Dynamic(func() s.Attr {
-			tb := titleBar.Get()
-			// 对齐 Winc：基于内容岛实时左缘连续计算避让边距，侧栏滑动途中标签平滑让出固定侧栏按钮，零跳变。
-			mainX := theme.IslandMargin + sidebarSlotW.Get()
-			btnRight := sidebarButtonLeft(tb) + theme.SidebarBtnSize
-			leftPad := max(theme.TabInset, btnRight+theme.SidebarBtnGap-mainX)
-			rightPad := float32(8)
-			if tb.Right > 0 {
-				rightPad = max(rightPad, tb.Right+6-theme.IslandMargin)
+	topBar := ui.Row().
+		Ref(&topBarEl).
+		Style(
+			s.Position(s.Relative),
+			s.Width(s.Fill),
+			s.Height(theme.TopBarHeight),
+			s.NoShrink(true),
+			s.Align(s.Center),
+			s.Gap(theme.TabGap),
+			s.Dynamic(func() s.Attr {
+				tb := titleBar.Get()
+				r, _ := layoutMemo.Get().RectOf(pp.ID)
+				cw := max(0, winSize.Get().Width-theme.IslandMargin*2-sidebarSlotW.Get())
+
+				// 仅左上角顶排岛参与固定侧栏按钮避让；其余拆出岛保持标准 TabInset（7 DIP）。
+				leftPad := theme.TabInset
+				if r.Y < 1 && r.X < 1 {
+					mainX := theme.IslandMargin + sidebarSlotW.Get()
+					btnRight := sidebarButtonLeft(tb) + theme.SidebarBtnSize
+					leftPad = max(theme.TabInset, btnRight+theme.SidebarBtnGap-mainX)
+				}
+
+				// 仅右上角顶排岛避让 Windows/Linux 右侧系统窗口按钮。
+				rightPad := float32(8)
+				if r.Y < 1 && tb.Right > 0 && (cw <= 0 || r.X+r.W >= cw-1) {
+					rightPad = max(rightPad, tb.Right+6-theme.IslandMargin)
+				}
+				return s.Padding(0, rightPad, 0, leftPad)
+			}),
+		)
+
+	topBar.
+		OnDragOver(func(_ tabDragPayload, over bool) {
+			if !over {
+				insertBarX.Set(-1)
 			}
-			return s.Padding(0, rightPad, 0, leftPad)
-		}),
-	).Children(func() {
-		tabs := ui.TabsBase(proj.ActiveTabIdx)
-		tabs.Reorder(func(from, to int) {
-			// MyGo TabsBase.Reorder 的 to 为插入前下标（拖到末尾时等于 len(tabs)），
-			// Workspace.ReorderTab 接收移除源项后的最终下标，向右拖动时须减一。
-			if to > from {
-				to--
-			}
-			if to == from {
+		}).
+		OnDragMove(func(_ tabDragPayload, at ui.Point) {
+			_, bx := computeTabInsertPos(at)
+			insertBarX.Set(bx)
+		}).
+		OnDrop(func(v tabDragPayload, at ui.Point) {
+			insertBarX.Set(-1)
+			insertIdx, _ := computeTabInsertPos(at)
+			if v.FromPane == pp.ID {
+				items := pp.Tabs.Peek()
+				fromIdx := slices.IndexFunc(items, func(it *TabItem) bool { return it.ID == v.TabID })
+				if fromIdx < 0 {
+					return
+				}
+				toIdx := insertIdx
+				if toIdx > fromIdx {
+					toIdx--
+				}
+				if toIdx != fromIdx {
+					proj.Ctrl.Dispatch(app.ReorderTabCmd{
+						PaneID:  pp.ID,
+						FromIdx: fromIdx,
+						ToIdx:   toIdx,
+					})
+				}
 				return
 			}
-			proj.Ctrl.Dispatch(app.ReorderTabCmd{
-				PaneID:  proj.ActivePaneID.Peek(),
-				FromIdx: from,
-				ToIdx:   to,
+			proj.Ctrl.Dispatch(app.MoveTabToPaneCmd{
+				FromPane:  v.FromPane,
+				TabID:     v.TabID,
+				ToPane:    pp.ID,
+				InsertIdx: insertIdx,
 			})
 		})
+
+	topBar.Children(func() {
+		tabs := ui.TabsBase(pp.ActiveIdx)
 		tabs.OnClose(func(i int) {
-			items := proj.Tabs.Peek()
+			items := pp.Tabs.Peek()
 			if i < 0 || i >= len(items) {
 				return
 			}
-			paneID := proj.ActivePaneID.Peek()
 			tabID := items[i].ID
+			// MyGo 在 OnClose 返回后总会改写 pp.ActiveIdx 并触发 tabs.List.OnChange；
+			// 无论关闭干净标签还是脏标签，统一抑制此次合成 OnChange，避免关闭非活动窗格标签时误抢占 ActivePane，
+			// 或关闭脏标签挂起时提前改写活动下标。
+			suppressTabChange = true
 			proj.Ctrl.Dispatch(app.CloseTabCmd{
-				PaneID: paneID,
+				PaneID: pp.ID,
 				TabID:  tabID,
 			})
-			// 若关闭的是脏标签且进入异步挂起等待，MyGo 仍会在 OnClose 返回后提前改写 ActiveTabIdx；
-			// 抑制此次合成的 OnChange 并在下一微帧同步回工作区真实活动下标。
-			if pane := proj.Ctrl.Workspace().FindPane(paneID); pane != nil {
-				for _, t := range pane.Tabs {
-					if t.ID == tabID {
-						suppressTabChange = true
-						c.Post(func() {
-							suppressTabChange = false
-							proj.Sync()
-						})
-						break
-					}
-				}
-			}
+			c.Post(func() {
+				suppressTabChange = false
+				proj.Sync()
+			})
 		})
 
-		tabs.List.OnChange(func() {
+		tabs.List.Ref(&listEl).OnChange(func() {
 			if suppressTabChange {
 				suppressTabChange = false
 				return
 			}
-			idx := proj.ActiveTabIdx.Peek()
-			items := proj.Tabs.Peek()
+			idx := pp.ActiveIdx.Peek()
+			items := pp.Tabs.Peek()
 			if idx < 0 || idx >= len(items) {
 				return
 			}
-			paneID := proj.ActivePaneID.Peek()
-			if p := proj.Ctrl.Workspace().FindPane(paneID); p != nil {
-				if cur := p.ActiveTab(); cur != nil && cur.ID == items[idx].ID {
+			if p := proj.Ctrl.Workspace().FindPane(pp.ID); p != nil {
+				if cur := p.ActiveTab(); cur != nil && cur.ID == items[idx].ID && proj.ActivePaneID.Peek() == pp.ID {
 					return
 				}
 			}
 			proj.Ctrl.Dispatch(app.ActivateTabCmd{
-				PaneID: paneID,
+				PaneID: pp.ID,
 				TabID:  items[idx].ID,
 			})
 		}).Style(
@@ -120,9 +225,12 @@ func renderContentTopBar(proj *Projection, titleBar ui.Reader[ui.TitleBar], side
 			s.NoShrink(false),
 			s.Shrink(1),
 		).Scrollbars(false).Children(func() {
-			ui.For(proj.Tabs, func(item *TabItem) workspace.TabID { return item.ID }, func(item *TabItem) {
+			ui.For(pp.Tabs, func(item *TabItem) workspace.TabID { return item.ID }, func(item *TabItem) {
 				isActive := func() bool {
-					return proj.ActiveDocPath.Get() == item.DocPath.Get()
+					return pp.DocPath.Get() == item.DocPath.Get()
+				}
+				isPaneFocused := func() bool {
+					return proj.ActivePaneID.Get() == pp.ID || len(proj.Panes.Get()) <= 1
 				}
 				hasStatusDot := func() bool {
 					return item.Conflict.Get() != app.ConflictNone || item.Dirty.Get()
@@ -131,21 +239,46 @@ func renderContentTopBar(proj *Projection, titleBar ui.Reader[ui.TitleBar], side
 					return hasStatusDot() || !isActive()
 				}
 				showLeftDivider := func() bool {
-					all := proj.Tabs.Get()
+					all := pp.Tabs.Get()
 					idx := slices.Index(all, item)
-					activeIdx := proj.ActiveTabIdx.Get()
+					activeIdx := pp.ActiveIdx.Get()
 					return idx > 0 && idx != activeIdx && idx-1 != activeIdx
 				}
 
+				var elRef ui.Element
 				tabEl := tabs.Tab().
+					Ref(&elRef).
 					Group().
 					Label(item.Title).
 					Tooltip(item.DocPath).
+					DragFrom(func() any {
+						return tabDragPayload{
+							FromPane: pp.ID,
+							TabID:    item.ID,
+							DocPath:  item.DocPath.Peek(),
+						}
+					}).
+					DragStartDistance(4).
+					DragLook(
+						s.Opacity(0.92),
+						s.Background(s.Palette.Surface),
+						s.Radius(theme.RadiusTab),
+						s.Shadow(s.BoxShadow{Y: 4, Blur: 14, Color: s.RGBA(0, 0, 0, 0.22)}),
+					).
 					OnPointer(func(ev ui.PointerEvent) {
-						// 中键点击快速关闭标签（保留 TabsBase 自身左键切换与拖拽重排）。
-						if ev.Kind == ui.PointerPress && ev.Button == 2 {
+						if ev.Kind != ui.PointerPress {
+							return
+						}
+						switch ev.Button {
+						case 0:
+							// 点击非活动窗格中已是该窗格活动态的标签时 TabsBase 不会触发 OnChange，主动同步窗格焦点。
+							if proj.ActivePaneID.Peek() != pp.ID {
+								proj.Ctrl.Dispatch(app.FocusPaneCmd{PaneID: pp.ID})
+							}
+						case 2:
+							// 中键点击快速关闭标签（保留 TabsBase 左键切换与 DragFrom 跨窗格拖拽）。
 							proj.Ctrl.Dispatch(app.CloseTabCmd{
-								PaneID: proj.ActivePaneID.Peek(),
+								PaneID: pp.ID,
 								TabID:  item.ID,
 							})
 						}
@@ -165,10 +298,17 @@ func renderContentTopBar(proj *Projection, titleBar ui.Reader[ui.TitleBar], side
 						s.Dynamic(func() s.Attr {
 							p := paletteOf(c)
 							if isActive() {
-								// Winc 风格：无外边框实底胶囊，活动态悬停保留强调底色不被 SurfaceHover 冲淡。
+								if isPaneFocused() {
+									// Winc 风格：无外边框实底胶囊，活动窗格活动态保留强调底色不被 SurfaceHover 冲淡。
+									return s.Of(
+										s.Background(p.TabFill),
+										s.TextColor(p.Text),
+										s.Hover(s.Background(p.TabFill), s.TextColor(p.Text)),
+									)
+								}
 								return s.Of(
-									s.Background(p.TabFill),
-									s.TextColor(p.Text),
+									s.Background(p.Hover),
+									s.TextColor(p.TextMuted),
 									s.Hover(s.Background(p.TabFill), s.TextColor(p.Text)),
 								)
 							}
@@ -251,26 +391,57 @@ func renderContentTopBar(proj *Projection, titleBar ui.Reader[ui.TitleBar], side
 						})
 					})
 
+				tabEls[item.ID] = elRef
+				ui.OnCleanup(func() {
+					delete(tabEls, item.ID)
+				})
+
 				tabEl.ContextMenu(func(m *ui.Menu) {
+					m.Item("向右拆分").OnClick(func() {
+						cw, ch := proj.ContentAreaSize()
+						proj.Ctrl.Dispatch(app.SplitPaneCmd{
+							AtPane:         pp.ID,
+							Axis:           workspace.AxisHorizontal,
+							InitialDocPath: item.DocPath.Peek(),
+							ContentW:       cw,
+							ContentH:       ch,
+						})
+					})
+					m.Item("向下拆分").OnClick(func() {
+						cw, ch := proj.ContentAreaSize()
+						proj.Ctrl.Dispatch(app.SplitPaneCmd{
+							AtPane:         pp.ID,
+							Axis:           workspace.AxisVertical,
+							InitialDocPath: item.DocPath.Peek(),
+							ContentW:       cw,
+							ContentH:       ch,
+						})
+					})
+					m.Separator()
 					m.Item("关闭标签").OnClick(func() {
 						proj.Ctrl.Dispatch(app.CloseTabCmd{
-							PaneID: proj.ActivePaneID.Peek(),
+							PaneID: pp.ID,
 							TabID:  item.ID,
 						})
 					})
-					if len(proj.Tabs.Peek()) > 1 {
+					if len(pp.Tabs.Peek()) > 1 {
 						m.Item("关闭其他标签").OnClick(func() {
 							proj.Ctrl.Dispatch(app.CloseTabsCmd{
-								PaneID:    proj.ActivePaneID.Peek(),
+								PaneID:    pp.ID,
 								KeepTabID: item.ID,
 							})
 						})
 					}
 					m.Item("关闭全部标签").OnClick(func() {
 						proj.Ctrl.Dispatch(app.CloseTabsCmd{
-							PaneID: proj.ActivePaneID.Peek(),
+							PaneID: pp.ID,
 						})
 					})
+					if len(proj.Panes.Peek()) > 1 {
+						m.Item("关闭当前窗格").OnClick(func() {
+							proj.Ctrl.Dispatch(app.ClosePaneCmd{PaneID: pp.ID})
+						})
+					}
 					m.Separator()
 					m.Item("在文件管理器中显示").OnClick(func() {
 						proj.Ctrl.Dispatch(app.RevealDocCmd{DocPath: item.DocPath.Peek()})
@@ -286,6 +457,9 @@ func renderContentTopBar(proj *Projection, titleBar ui.Reader[ui.TitleBar], side
 			Tooltip("新建笔记  "+ui.ShortcutText(ui.Cmd, ui.KeyN)).
 			OnHover(newTabHovered.Set).
 			OnClick(func() {
+				if proj.ActivePaneID.Peek() != pp.ID {
+					proj.Ctrl.Dispatch(app.FocusPaneCmd{PaneID: pp.ID})
+				}
 				next := proj.Ctrl.NextAvailableNotePath("")
 				proj.Ctrl.Dispatch(app.CreateDocCmd{DocPath: next})
 			}).
@@ -316,13 +490,58 @@ func renderContentTopBar(proj *Projection, titleBar ui.Reader[ui.TitleBar], side
 			s.Height(s.Fill),
 		)
 
+		// 窄窗降级隐藏窗格提示胶囊：仅在窗口缩窄致其余窗格暂隐时出现在活动窗格顶栏，点击即可切至隐藏窗格。
+		ui.Show(func() bool {
+			return proj.ActivePaneID.Get() == pp.ID && len(layoutMemo.Get().Hidden) > 0
+		}, func() {
+			ui.ButtonBase().
+				Label("切换已暂隐窗格").
+				Tooltip("窗口变窄已暂隐其余窗格，点击轮换切换").
+				OnClick(func() {
+					hidden := layoutMemo.Peek().Hidden
+					if len(hidden) == 0 {
+						return
+					}
+					// 按叶子顺序从当前活动窗格之后环形查找下一个已暂隐窗格，确保 3+ 窗格全部可达而非在两窗格间往返。
+					ws := proj.Ctrl.Workspace()
+					leaves := ws.Leaves()
+					curIdx := slices.IndexFunc(leaves, func(l *workspace.LeafPane) bool { return l.ID == ws.ActivePane })
+					target := hidden[0]
+					if curIdx >= 0 && len(leaves) > 1 {
+						for step := 1; step < len(leaves); step++ {
+							cand := leaves[(curIdx+step)%len(leaves)].ID
+							if slices.Contains(hidden, cand) {
+								target = cand
+								break
+							}
+						}
+					}
+					proj.Ctrl.Dispatch(app.FocusPaneCmd{PaneID: target})
+				}).
+				Style(
+					s.Height(theme.TabHeight),
+					s.Padding(0, 8),
+					s.Radius(theme.RadiusRow),
+					s.Align(s.Center),
+					s.NoShrink(true),
+					s.TextColor(s.Palette.TextMuted),
+					s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
+					s.Pressed(s.Background(s.Palette.SurfacePressed)),
+				).
+				Children(func() {
+					ui.Text(func() string {
+						return fmt.Sprintf("+%d 窗格", len(layoutMemo.Get().Hidden))
+					}).Style(s.FontSize(theme.FontUISmall), s.NoWrap(true))
+				})
+		})
+
 		// 纯源码模式极简返回提示胶囊：仅在 ⌘/ 切入源码视图时浮现，平时零常驻按钮噪音。
-		ui.Show(proj.SourceMode, func() {
+		ui.Show(pp.SourceMode, func() {
 			ui.ButtonBase().
 				Label("退出源码模式").
 				Tooltip("切回所见即所得  "+ui.ShortcutText(ui.Cmd, ui.KeySlash)).
 				OnClick(func() {
-					proj.ToggleSourceMode()
+					proj.Ctrl.Dispatch(app.ToggleViewModeCmd{PaneID: pp.ID})
 				}).
 				Style(
 					s.Height(theme.TabHeight),
@@ -341,7 +560,7 @@ func renderContentTopBar(proj *Projection, titleBar ui.Reader[ui.TitleBar], side
 
 		// 右侧轻操作：仅在文档有未保存修改时显示极简保存按钮。
 		ui.Show(func() bool {
-			return proj.ActiveDocPath.Get() != "" && proj.ActiveDocDirty.Get()
+			return pp.DocPath.Get() != "" && pp.DocDirty.Get()
 		}, func() {
 			saveHovered := ui.NewSignal(false)
 			ui.ButtonBase().
@@ -349,7 +568,7 @@ func renderContentTopBar(proj *Projection, titleBar ui.Reader[ui.TitleBar], side
 				Tooltip("保存  "+ui.ShortcutText(ui.Cmd, ui.KeyS)).
 				OnHover(saveHovered.Set).
 				OnClick(func() {
-					proj.Ctrl.Dispatch(app.SaveDocCmd{})
+					proj.Ctrl.Dispatch(app.SaveDocCmd{DocPath: pp.DocPath.Peek()})
 				}).
 				Style(
 					s.Height(theme.TabHeight),
@@ -370,19 +589,44 @@ func renderContentTopBar(proj *Projection, titleBar ui.Reader[ui.TitleBar], side
 						Hovered:    saveHovered,
 					})
 					ui.Text(func() string {
-						if proj.ActiveDocSaving.Get() {
+						if pp.DocSaving.Get() {
 							return "保存中"
 						}
 						return "保存"
 					}).Style(s.FontSize(theme.FontUISmall), s.NoWrap(true))
 				})
 		})
+
+		// 标签栏拖拽重排/跨窗格移入时的 2 DIP 强调色插入指示竖线。
+		ui.Show(func() bool { return insertBarX.Get() >= 0 }, func() {
+			ui.Box().
+				PassThrough(true).
+				Style(
+					s.Position(s.Absolute),
+					s.ZIndex(9),
+					s.Top((theme.TopBarHeight-20)/2),
+					s.Width(2),
+					s.Height(20),
+					s.Radius(1),
+					s.Dynamic(func() s.Attr {
+						return s.Of(
+							s.Left(insertBarX.Get()),
+							s.Background(paletteOf(c).Accent),
+						)
+					}),
+				)
+		})
 	})
 }
 
-func renderStatusBanners(proj *Projection) {
-	// 1. 根目录被外部移走提示横幅。
-	ui.Show(proj.RootMoved, func() {
+func renderPaneStatusBanners(proj *Projection, pp *PaneProjection, layoutMemo *ui.Memo[workspace.LayoutResult]) {
+	isPrimaryBannerPane := func() bool {
+		r, ok := layoutMemo.Get().RectOf(pp.ID)
+		return ok && r.X < 1 && r.Y < 1
+	}
+
+	// 1. 根目录被外部移走提示横幅（全工作区仅左上主岛展示一条，避免多窗格重复）。
+	ui.Show(func() bool { return proj.RootMoved.Get() && isPrimaryBannerPane() }, func() {
 		renderInlineBanner(true, func() string {
 			return "当前知识库目录已在外部被移动或替换，建议重新打开知识库以保证同步一致"
 		}, func() {
@@ -395,22 +639,22 @@ func renderStatusBanners(proj *Projection) {
 	})
 
 	// 2. 文档外部修改/删除冲突横幅（单行轻横幅，不阻塞切换其他标签，docs/ui.md §5.4）。
-	ui.Show(func() bool { return proj.ActiveConflict.Get() != app.ConflictNone }, func() {
+	ui.Show(func() bool { return pp.Conflict.Get() != app.ConflictNone }, func() {
 		ui.Dynamic(func() {
-			kind := proj.ActiveConflict.Get()
+			kind := pp.Conflict.Get()
 			if kind == app.ConflictDeleted {
 				renderInlineBanner(false, func() string {
 					return "原文件已在外部被删除，你可以重新创建文件、另存副本或关闭标签"
 				}, func() {
 					bannerBtn("重新创建", func() {
 						proj.Ctrl.Dispatch(app.ResolveConflictCmd{
-							DocPath: proj.ActiveDocPath.Peek(),
+							DocPath: pp.DocPath.Peek(),
 							Action:  app.ConflictRecreate,
 						})
 					})
 					bannerBtn("另存副本", func() {
 						proj.Ctrl.Dispatch(app.ResolveConflictCmd{
-							DocPath: proj.ActiveDocPath.Peek(),
+							DocPath: pp.DocPath.Peek(),
 							Action:  app.ConflictSaveCopy,
 						})
 					})
@@ -422,19 +666,19 @@ func renderStatusBanners(proj *Projection) {
 			}, func() {
 				bannerBtn("重新加载", func() {
 					proj.Ctrl.Dispatch(app.ResolveConflictCmd{
-						DocPath: proj.ActiveDocPath.Peek(),
+						DocPath: pp.DocPath.Peek(),
 						Action:  app.ConflictReload,
 					})
 				})
 				bannerBtn("覆盖写入", func() {
 					proj.Ctrl.Dispatch(app.ResolveConflictCmd{
-						DocPath: proj.ActiveDocPath.Peek(),
+						DocPath: pp.DocPath.Peek(),
 						Action:  app.ConflictOverwrite,
 					})
 				})
 				bannerBtn("另存副本", func() {
 					proj.Ctrl.Dispatch(app.ResolveConflictCmd{
-						DocPath: proj.ActiveDocPath.Peek(),
+						DocPath: pp.DocPath.Peek(),
 						Action:  app.ConflictSaveCopy,
 					})
 				})
@@ -444,19 +688,19 @@ func renderStatusBanners(proj *Projection) {
 
 	// 3. 保存失败横幅（非冲突类错误）。
 	ui.Show(func() bool {
-		return proj.ActiveConflict.Get() == app.ConflictNone && proj.ActiveSaveErr.Get() != ""
+		return pp.Conflict.Get() == app.ConflictNone && pp.SaveErr.Get() != ""
 	}, func() {
 		renderInlineBanner(true, func() string {
-			return "保存失败：" + proj.ActiveSaveErr.Get()
+			return "保存失败：" + pp.SaveErr.Get()
 		}, func() {
 			bannerBtn("重试保存", func() {
-				proj.Ctrl.Dispatch(app.SaveDocCmd{})
+				proj.Ctrl.Dispatch(app.SaveDocCmd{DocPath: pp.DocPath.Peek()})
 			})
 		})
 	})
 
-	// 4. 控制器通用错误轻提示条。
-	ui.Show(func() bool { return proj.LastError.Get() != "" }, func() {
+	// 4. 控制器通用错误轻提示条（全工作区仅左上主岛展示一条）。
+	ui.Show(func() bool { return proj.LastError.Get() != "" && isPrimaryBannerPane() }, func() {
 		renderInlineBanner(true, proj.LastError.Get, func() {
 			bannerBtn("关闭", func() {
 				proj.Ctrl.Dispatch(app.DismissErrorCmd{})
@@ -512,31 +756,92 @@ func bannerBtn(label string, onClick func()) {
 		)
 }
 
-func renderDocumentArea(proj *Projection) {
-	ui.Box().Style(
-		s.Width(s.Fill),
-		s.Grow(1),
-		s.MinHeight(0),
-	).Children(func() {
-		ui.Show(func() bool { return proj.ActiveDocPath.Get() != "" }, func() {
-			ui.Show(proj.ActiveDocReady, func() {
+func renderPaneDocumentArea(proj *Projection, pp *PaneProjection) {
+	c := ui.Current()
+	var bodyEl ui.Element
+	dropZoneSig := ui.NewSignal(dropZoneNone)
+
+	body := ui.Box().
+		Ref(&bodyEl).
+		Style(
+			s.Position(s.Relative),
+			s.Width(s.Fill),
+			s.Grow(1),
+			s.MinHeight(0),
+		)
+
+	body.
+		OnDragOver(func(_ tabDragPayload, over bool) {
+			if !over {
+				dropZoneSig.Set(dropZoneNone)
+			}
+		}).
+		OnDragMove(func(v tabDragPayload, at ui.Point) {
+			z := computePaneDropZone(bodyEl.Bounds(), at, v.FromPane == pp.ID, len(pp.Tabs.Peek()))
+			dropZoneSig.Set(z)
+		}).
+		OnDrop(func(v tabDragPayload, at ui.Point) {
+			z := computePaneDropZone(bodyEl.Bounds(), at, v.FromPane == pp.ID, len(pp.Tabs.Peek()))
+			dropZoneSig.Set(dropZoneNone)
+			if z == dropZoneNone {
+				return
+			}
+			if z == dropZoneCenter {
+				if v.FromPane != pp.ID {
+					proj.Ctrl.Dispatch(app.MoveTabToPaneCmd{
+						FromPane:  v.FromPane,
+						TabID:     v.TabID,
+						ToPane:    pp.ID,
+						InsertIdx: -1,
+					})
+				}
+				return
+			}
+			cw, ch := proj.ContentAreaSize()
+			var axis workspace.Axis
+			var before bool
+			switch z {
+			case dropZoneLeft:
+				axis, before = workspace.AxisHorizontal, true
+			case dropZoneRight:
+				axis, before = workspace.AxisHorizontal, false
+			case dropZoneTop:
+				axis, before = workspace.AxisVertical, true
+			case dropZoneBottom:
+				axis, before = workspace.AxisVertical, false
+			}
+			proj.Ctrl.Dispatch(app.SplitMoveTabCmd{
+				FromPane: v.FromPane,
+				TabID:    v.TabID,
+				AtPane:   pp.ID,
+				Axis:     axis,
+				Before:   before,
+				ContentW: cw,
+				ContentH: ch,
+			})
+		})
+
+	body.Children(func() {
+		ui.Show(func() bool { return pp.DocPath.Get() != "" }, func() {
+			ui.Show(pp.DocReady, func() {
 				ui.Dynamic(func() {
-					kind := proj.ActiveDocKind.Get()
-					docPath := proj.ActiveDocPath.Get()
-					paneID := proj.ActivePaneID.Get()
+					kind := pp.DocKind.Get()
+					docPath := pp.DocPath.Get()
 					render := proj.Views.Resolve(kind, proj.Ctrl.ExtRegistry())
-					render(proj, paneID, docPath)
+					render(proj, pp.ID, docPath)
 				})
 			}, func() {
-				renderUnavailableDocumentState(proj)
+				renderUnavailableDocumentState(proj, pp)
 			})
 		}, func() {
-			renderEmptyDocumentState(proj)
+			renderEmptyDocumentState(proj, pp)
 		})
+
+		renderSplitPreviewOverlay(c, dropZoneSig)
 	})
 }
 
-func renderUnavailableDocumentState(proj *Projection) {
+func renderUnavailableDocumentState(proj *Projection, pp *PaneProjection) {
 	ui.Column().Style(
 		s.Width(s.Fill),
 		s.Height(s.Fill),
@@ -545,7 +850,7 @@ func renderUnavailableDocumentState(proj *Projection) {
 		s.Gap(12),
 		s.Padding(24),
 	).Children(func() {
-		ui.Show(func() bool { return proj.ActiveDocLoadErr.Get() != "" }, func() {
+		ui.Show(func() bool { return pp.DocLoadErr.Get() != "" }, func() {
 			ui.Icon(theme.IconAlertTriangle.StaticSVG()).Style(
 				s.Width(20),
 				s.Height(20),
@@ -556,26 +861,26 @@ func renderUnavailableDocumentState(proj *Projection) {
 				s.FontWeight(s.Medium),
 				s.TextColor(s.Palette.Text),
 			)
-			ui.Text(proj.ActiveDocLoadErr).Style(
+			ui.Text(pp.DocLoadErr).Style(
 				s.FontSize(theme.FontUISmall),
 				s.TextColor(s.Palette.TextMuted),
 				s.MaxWidth(460),
 			)
 			ui.Row().Style(s.Gap(8), s.Padding(4, 0, 0, 0)).Children(func() {
 				bannerBtn("重试读取", func() {
-					if doc := proj.ActiveDocPath.Peek(); doc != "" {
+					if doc := pp.DocPath.Peek(); doc != "" {
 						proj.Ctrl.Dispatch(app.OpenDocCmd{
-							PaneID:  proj.ActivePaneID.Peek(),
+							PaneID:  pp.ID,
 							DocPath: doc,
 						})
 					}
 				})
 				bannerBtn("关闭标签", func() {
-					tabs := proj.Tabs.Peek()
-					idx := proj.ActiveTabIdx.Peek()
+					tabs := pp.Tabs.Peek()
+					idx := pp.ActiveIdx.Peek()
 					if idx >= 0 && idx < len(tabs) {
 						proj.Ctrl.Dispatch(app.CloseTabCmd{
-							PaneID: proj.ActivePaneID.Peek(),
+							PaneID: pp.ID,
 							TabID:  tabs[idx].ID,
 						})
 					}
@@ -590,7 +895,7 @@ func renderUnavailableDocumentState(proj *Projection) {
 	})
 }
 
-func renderEmptyDocumentState(proj *Projection) {
+func renderEmptyDocumentState(proj *Projection, pp *PaneProjection) {
 	c := ui.Current()
 	ui.Column().Style(
 		s.Width(s.Fill),
@@ -609,6 +914,9 @@ func renderEmptyDocumentState(proj *Projection) {
 			Label("新建空白笔记").
 			OnHover(newNoteHovered.Set).
 			OnClick(func() {
+				if proj.ActivePaneID.Peek() != pp.ID {
+					proj.Ctrl.Dispatch(app.FocusPaneCmd{PaneID: pp.ID})
+				}
 				next := proj.Ctrl.NextAvailableNotePath("")
 				proj.Ctrl.Dispatch(app.CreateDocCmd{DocPath: next})
 			}).
@@ -639,9 +947,13 @@ func renderEmptyDocumentState(proj *Projection) {
 	})
 }
 
-// renderPlainTextView 是步骤 2 的过渡与后续通用纯文本/降级文档视图：
-// 居中阅读列布局，无外框焦点线干扰，直接读写同步至 core/text.Buffer。
-func renderPlainTextView(proj *Projection, _ workspace.PaneID, _ string) {
+// renderPlainTextView 是步骤 2 的过渡与通用纯文本/降级文档视图：
+// 居中阅读列布局，无外框焦点线干扰，按窗格投影独立读写共享 core/text.Buffer。
+func renderPlainTextView(proj *Projection, paneID workspace.PaneID, _ string) {
+	pp := proj.Pane(paneID)
+	if pp == nil {
+		return
+	}
 	ui.Column().Style(
 		s.Width(s.Fill),
 		s.Height(s.Fill),
@@ -659,17 +971,22 @@ func renderPlainTextView(proj *Projection, _ workspace.PaneID, _ string) {
 				return s.MaxWidth(s.Percent(100))
 			}),
 		).Children(func() {
-			ui.TextArea(proj.EditorText).
+			ui.TextArea(pp.EditorText).
 				Placeholder("开始写作…").
-				ReadOnly(proj.ActiveDocLocked).
+				ReadOnly(pp.DocLocked).
+				OnFocus(func(focused bool) {
+					if focused && proj.ActivePaneID.Peek() != paneID {
+						proj.Ctrl.Dispatch(app.FocusPaneCmd{PaneID: paneID})
+					}
+				}).
 				OnChange(func() {
-					doc := proj.ActiveDocPath.Peek()
-					if doc == "" || !proj.ActiveDocReady.Peek() {
+					doc := pp.DocPath.Peek()
+					if doc == "" || !pp.DocReady.Peek() {
 						return
 					}
 					proj.Ctrl.Dispatch(app.EditDocTextCmd{
 						DocPath: doc,
-						NewText: proj.EditorText.Peek(),
+						NewText: pp.EditorText.Peek(),
 					})
 				}).
 				Label("文档正文").

@@ -140,7 +140,10 @@ func (c *Controller) applySaveResult(e SaveResultEvent) {
 		if s.Dirty() && !s.Composing {
 			c.startSave(s)
 		} else {
-			if s.watchDirty && !s.Composing {
+			pendingMoveOrTrash := c.pending != nil &&
+				(c.pending.kind == PendingRenameMove || c.pending.kind == PendingTrash) &&
+				pathMatchesPrefix(s.DocPath, c.pending.oldPath)
+			if s.watchDirty && !s.Composing && !s.FileOpLocked && !pendingMoveOrTrash {
 				s.watchDirty = false
 				c.checkSessionAgainstDisk(s)
 			}
@@ -278,6 +281,7 @@ func (c *Controller) applyWatchBatch(e WatchBatchEvent) {
 	c.triggerScan()
 
 	checked := make(map[string]bool)
+	assetChanged := false
 	for _, ch := range e.Changes {
 		candidates := []string{ch.Path}
 		if ch.OldPath != "" {
@@ -285,7 +289,13 @@ func (c *Controller) applyWatchBatch(e WatchBatchEvent) {
 		}
 		for _, raw := range candidates {
 			cleaned, err := vault.CleanDocPath(raw)
-			if err != nil || checked[cleaned] {
+			if err != nil {
+				continue
+			}
+			if c.recordAssetChange(cleaned) {
+				assetChanged = true
+			}
+			if checked[cleaned] {
 				continue
 			}
 			s := c.sessions[cleaned]
@@ -293,13 +303,17 @@ func (c *Controller) applyWatchBatch(e WatchBatchEvent) {
 				continue
 			}
 			checked[cleaned] = true
-			if s.Saving || s.Composing {
-				// 写盘或 IME 组字期间暂缓对账，待保存收口或组字结束后补核一次，避免漏掉外部改动或中断组字。
+			if s.FileOpLocked || s.Saving || s.Composing {
+				// 文件操作锁定、写盘或 IME 组字期间暂缓对账并保留 watchDirty，
+				// 待重命名回执（按新/原路径）、保存收口或组字结束后补核一次，兼顾防自身回波与不漏真实外部改写。
 				s.watchDirty = true
 				continue
 			}
 			c.checkSessionAgainstDisk(s)
 		}
+	}
+	if assetChanged {
+		c.notify()
 	}
 }
 
@@ -332,8 +346,8 @@ func (c *Controller) applyExternalCheck(e ExternalCheckEvent) {
 	if s == nil || s.Saving || s.DocPath != e.DocPath || s.Buf == nil {
 		return
 	}
-	if s.Composing {
-		// 读盘在途期间用户进入组字态：绝不静默清空未上屏输入，标记待补核并在组字结束后重新对账。
+	if s.FileOpLocked || s.Composing {
+		// 文件操作锁定或组字在途：绝不静默误判外部删除或清空输入，保留待补核标记在解除后按最新路径重核。
 		s.watchDirty = true
 		return
 	}
@@ -477,9 +491,11 @@ func (c *Controller) finishCloseTabs(paneID workspace.PaneID, tabIDs []workspace
 			}
 		}
 	}
-	// 确保切换后的新活动标签已加载内容。
-	if active := c.ActiveDocPath(); active != "" {
-		c.ensureSessionLoaded(c.ws.ActivePane, active)
+	// 确保关闭或合并窗格后，各可见窗格的新活动标签均已加载内容。
+	for _, leaf := range c.ws.Leaves() {
+		if tab := leaf.ActiveTab(); tab != nil {
+			c.ensureSessionLoaded(leaf.ID, tab.DocPath)
+		}
 	}
 	c.saveVaultStateAsync()
 	c.notify()

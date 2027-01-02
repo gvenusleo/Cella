@@ -48,6 +48,12 @@ func FindLeafAt(doc *Document, drift *Drift, buf *text.Buffer, offset int) (Leaf
 
 func mapLeafRange(lf LeafRange, drift *Drift, buf *text.Buffer) LeafRange {
 	if drift == nil || drift.Empty() {
+		if buf != nil {
+			n := buf.Len()
+			lf.Start = clampInt(lf.Start, 0, n)
+			lf.End = clampInt(lf.End, lf.Start, n)
+			lf.ContentStart = clampInt(lf.ContentStart, lf.Start, lf.End)
+		}
 		return lf
 	}
 	r := drift.MapRange(text.ByteRange{Start: lf.Start, End: lf.End}, buf)

@@ -143,6 +143,7 @@ func layoutTableBlock(env *layoutEnv, blk markdown.Block, x, width float32, dept
 			}
 
 			rc := resolveTableCell(env, cStart, cEnd, segStart, segEnd, base, fontSize)
+			prepareInlineImageObjects(env, rc.inline, rc.spans, min(max(width, 160), 280), true)
 			grid[rIdx][cIdx] = rc
 
 			l := env.shaper(rc.spans, rowSt, 0)
@@ -176,6 +177,7 @@ func layoutTableBlock(env *layoutEnv, blk markdown.Block, x, width float32, dept
 
 		rowStartFrag := len(frags)
 		rowMaxH := lineH
+		var rowImgShapes []laidShape
 		cellX := tableX
 		for cIdx := range numCols {
 			cw := colWidths[cIdx]
@@ -191,6 +193,7 @@ func layoutTableBlock(env *layoutEnv, blk markdown.Block, x, width float32, dept
 			}
 
 			rc := grid[rIdx][cIdx]
+			imgObjs := prepareInlineImageObjects(env, rc.inline, rc.spans, innerW, true)
 			l := env.shaperWith(rc.spans, rowSt, ui.TextShape{Width: innerW, Align: align})
 			frag := laidFragment{
 				x:              cellX + tableCellPadX,
@@ -212,6 +215,9 @@ func layoutTableBlock(env *layoutEnv, blk markdown.Block, x, width float32, dept
 				gapPreeditE:    rc.gapPreE,
 			}
 			frags = append(frags, frag)
+			if len(imgObjs) > 0 {
+				rowImgShapes = append(rowImgShapes, buildInlineImageShapes(env, rc.inline, l, imgObjs, frag.x, frag.y)...)
+			}
 			rowMaxH = max(rowMaxH, frag.h)
 			cellX += cw
 		}
@@ -224,6 +230,9 @@ func layoutTableBlock(env *layoutEnv, blk markdown.Block, x, width float32, dept
 				radius: tableRadius,
 				color:  env.pal.TableHeaderBg,
 			})
+		}
+		if len(rowImgShapes) > 0 {
+			shapes = append(shapes, rowImgShapes...)
 		}
 		if rIdx > 0 {
 			shapes = append(shapes, laidShape{
@@ -281,6 +290,22 @@ func layoutTableBlock(env *layoutEnv, blk markdown.Block, x, width float32, dept
 		totalH = curY + tableScrollBarRoom
 	}
 
+	var tableBar *laidTableBar
+	if env.active && env.caret >= blk.Start && env.caret <= blk.End {
+		tblSrc := safeSliceView(env.src, blk.Start, blk.End)
+		if meta, ok := markdown.TableCellContext(tblSrc, env.caret-blk.Start); ok {
+			tableBar = &laidTableBar{
+				rect:       ui.Rect{X: tableX, Y: 0, W: viewW, H: curY},
+				row:        meta.Row,
+				col:        meta.Col,
+				cols:       meta.Cols,
+				align:      meta.Align,
+				tableStart: blk.Start,
+				tableEnd:   blk.End,
+			}
+		}
+	}
+
 	botGap := paraGap
 	if depth > 0 {
 		botGap = 0
@@ -292,6 +317,7 @@ func layoutTableBlock(env *layoutEnv, blk markdown.Block, x, width float32, dept
 		shapes:    shapes,
 		frags:     frags,
 		scrollers: scrollers,
+		tableBar:  tableBar,
 		docStart:  blk.Start,
 		docEnd:    blk.End,
 	}

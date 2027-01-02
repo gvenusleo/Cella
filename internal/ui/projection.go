@@ -1,7 +1,9 @@
 package ui
 
 import (
+	"hash/fnv"
 	"maps"
+	"math"
 	"path"
 	"slices"
 	"strings"
@@ -24,6 +26,56 @@ type TabItem struct {
 	Dirty    *ui.Signal[bool]
 	Saving   *ui.Signal[bool]
 	Conflict *ui.Signal[app.ConflictKind]
+}
+
+// PaneProjection 保存单个叶子窗格的细粒度信号投影（以稳定 PaneID 为键），
+// 使多窗格并行展示独立标签栏、所见即所得/纯源码模式与编辑状态互不干扰。
+type PaneProjection struct {
+	ID         workspace.PaneID
+	Tabs       *ui.Signal[[]*TabItem]
+	tabItems   map[workspace.TabID]*TabItem
+	ActiveIdx  *ui.Signal[int]
+	DocPath    *ui.Signal[string]
+	SessionID  *ui.Signal[app.SessionID]
+	DocSyncSeq *ui.Signal[uint64]
+	DocReady   *ui.Signal[bool]
+	DocLocked  *ui.Signal[bool]
+	DocLoadErr *ui.Signal[string]
+	DocKind    *ui.Signal[ext.DocKind]
+	DocDirty   *ui.Signal[bool]
+	DocSaving  *ui.Signal[bool]
+	Conflict   *ui.Signal[app.ConflictKind]
+	SaveErr    *ui.Signal[string]
+	SourceMode *ui.Signal[bool]
+
+	EditorText     *ui.Signal[string]
+	syncedBuf      *text.Buffer
+	syncedRev      uint64
+	syncedTxSeq    uint64
+	syncedKind     ext.DocKind
+	syncedPlainSeq uint64
+}
+
+func newPaneProjection(id workspace.PaneID) *PaneProjection {
+	return &PaneProjection{
+		ID:         id,
+		Tabs:       ui.NewSignalFunc([]*TabItem(nil), slices.Equal),
+		tabItems:   make(map[workspace.TabID]*TabItem),
+		ActiveIdx:  ui.NewSignal(-1),
+		DocPath:    ui.NewSignal(""),
+		SessionID:  ui.NewSignal(app.SessionID(0)),
+		DocSyncSeq: ui.NewSignal(uint64(0)),
+		DocReady:   ui.NewSignal(false),
+		DocLocked:  ui.NewSignal(false),
+		DocLoadErr: ui.NewSignal(""),
+		DocKind:    ui.NewSignal(ext.DocKind("plaintext")),
+		DocDirty:   ui.NewSignal(false),
+		DocSaving:  ui.NewSignal(false),
+		Conflict:   ui.NewSignal(app.ConflictNone),
+		SaveErr:    ui.NewSignal(""),
+		SourceMode: ui.NewSignal(false),
+		EditorText: ui.NewSignal(""),
+	}
 }
 
 // Actions 由 cmd/cella 注入的原生平台交互回调（如目录选择器、独立设置窗口），无时在测试环境优雅降级。
@@ -51,29 +103,14 @@ type Projection struct {
 	ExpandedDirs *ui.Set[string]
 	SelectedPath *ui.Signal[string]
 
-	ActivePaneID     *ui.Signal[workspace.PaneID]
-	Tabs             *ui.Signal[[]*TabItem]
-	tabItems         map[workspace.TabID]*TabItem
-	ActiveTabIdx     *ui.Signal[int]
-	ActiveDocPath    *ui.Signal[string]
-	ActiveSessionID  *ui.Signal[app.SessionID]
-	ActiveDocSyncSeq *ui.Signal[uint64]
-	ActiveDocReady   *ui.Signal[bool]
-	ActiveDocLocked  *ui.Signal[bool]
-	ActiveDocLoadErr *ui.Signal[string]
-	ActiveDocKind    *ui.Signal[ext.DocKind]
-	ActiveDocDirty   *ui.Signal[bool]
-	ActiveDocSaving  *ui.Signal[bool]
-	ActiveConflict   *ui.Signal[app.ConflictKind]
-	ActiveSaveErr    *ui.Signal[string]
-	SourceMode       *ui.Signal[bool]
-	sourceModes      map[app.SessionID]bool
-
-	EditorText     *ui.Signal[string]
-	syncedBuf      *text.Buffer // 按 Buffer 实例身份判断是否重载或切库，避免 Revision 归零时漏刷正文
-	syncedRev      uint64
-	syncedTxSeq    uint64
-	syncedVaultGen uint64
+	ActivePaneID    *ui.Signal[workspace.PaneID]
+	ActiveDocPath   *ui.Signal[string]
+	Panes           *ui.Signal[[]*PaneProjection]
+	panesByID       map[workspace.PaneID]*PaneProjection
+	WorkspaceRev    *ui.Signal[uint64]
+	ContentSize     *ui.Signal[ui.Size]
+	lastWsLayoutSig uint64
+	syncedVaultGen  uint64
 
 	ThemeMode    *ui.Signal[config.ThemeMode]
 	UIFont       *ui.Signal[string]
@@ -131,25 +168,12 @@ func NewProjection(ctrl *app.Controller, views *ViewRegistry, actions Actions) *
 		ExpandedDirs: ui.NewSet[string](),
 		SelectedPath: ui.NewSignal(""),
 
-		ActivePaneID:     ui.NewSignal(workspace.PaneID(1)),
-		Tabs:             ui.NewSignalFunc([]*TabItem(nil), slices.Equal),
-		tabItems:         make(map[workspace.TabID]*TabItem),
-		ActiveTabIdx:     ui.NewSignal(-1),
-		ActiveDocPath:    ui.NewSignal(""),
-		ActiveSessionID:  ui.NewSignal(app.SessionID(0)),
-		ActiveDocSyncSeq: ui.NewSignal(uint64(0)),
-		ActiveDocReady:   ui.NewSignal(false),
-		ActiveDocLocked:  ui.NewSignal(false),
-		ActiveDocLoadErr: ui.NewSignal(""),
-		ActiveDocKind:    ui.NewSignal(ext.DocKind("plaintext")),
-		ActiveDocDirty:   ui.NewSignal(false),
-		ActiveDocSaving:  ui.NewSignal(false),
-		ActiveConflict:   ui.NewSignal(app.ConflictNone),
-		ActiveSaveErr:    ui.NewSignal(""),
-		SourceMode:       ui.NewSignal(false),
-		sourceModes:      make(map[app.SessionID]bool),
-
-		EditorText: ui.NewSignal(""),
+		ActivePaneID:  ui.NewSignal(workspace.PaneID(1)),
+		ActiveDocPath: ui.NewSignal(""),
+		Panes:         ui.NewSignalFunc([]*PaneProjection(nil), slices.Equal),
+		panesByID:     make(map[workspace.PaneID]*PaneProjection),
+		WorkspaceRev:  ui.NewSignal(uint64(1)),
+		ContentSize:   ui.NewSignal(ui.Size{}),
 
 		ThemeMode:    ui.NewSignal(config.ThemeSystem),
 		UIFont:       ui.NewSignal(""),
@@ -211,25 +235,26 @@ func (p *Projection) OpenTreeFilter() {
 	p.treeFilterFocusSeq.Set(p.treeFilterFocusSeq.Peek() + 1)
 }
 
-// ToggleSourceMode 在当前活动 Markdown 文档的所见即所得与纯源码视图间切换（⌘/），共享同一 Buffer 与撤销栈。
-func (p *Projection) ToggleSourceMode() {
-	if !p.VaultOpen.Peek() || !p.ActiveDocReady.Peek() {
-		return
+// Pane 返回指定窗格的细粒度信号投影（找不到时返回 nil）。
+func (p *Projection) Pane(id workspace.PaneID) *PaneProjection {
+	return p.panesByID[id]
+}
+
+// ActivePane 返回当前活动窗格的细粒度信号投影（无可用窗格时返回 nil）。
+func (p *Projection) ActivePane() *PaneProjection {
+	if pp := p.panesByID[p.ActivePaneID.Peek()]; pp != nil {
+		return pp
 	}
-	if p.ActiveDocKind.Peek() != ext.DocKind("markdown") {
-		return
+	if panes := p.Panes.Peek(); len(panes) > 0 {
+		return panes[0]
 	}
-	sid := p.ActiveSessionID.Peek()
-	if sid == 0 {
-		return
-	}
-	next := !p.sourceModes[sid]
-	if next {
-		p.sourceModes[sid] = true
-	} else {
-		delete(p.sourceModes, sid)
-	}
-	p.SourceMode.Set(next)
+	return nil
+}
+
+// ContentAreaSize 返回当前工作区右侧内容区域逻辑宽高，供菜单与快捷键拆分窗格时校验最小空间约束。
+func (p *Projection) ContentAreaSize() (float32, float32) {
+	sz := p.ContentSize.Peek()
+	return sz.Width, sz.Height
 }
 
 // Sync 将 Controller 当前纯 Go 状态增量同步至各 Signal（仅在主线程调用）。
@@ -252,8 +277,7 @@ func (p *Projection) Sync() {
 		p.TreeFilterQuery.Set("")
 		p.ExpandedDirs.Clear()
 		p.SelectedPath.Set("")
-		clear(p.sourceModes)
-		p.SourceMode.Set(false)
+		clear(p.panesByID)
 	}
 
 	p.VaultOpen.Set(c.VaultOpen())
@@ -289,82 +313,155 @@ func (p *Projection) Sync() {
 	}
 
 	ws := c.Workspace()
-	pane := ws.FindPane(ws.ActivePane)
+	leaves := ws.Leaves()
+	alivePanes := make(map[workspace.PaneID]struct{}, len(leaves))
+	paneList := make([]*PaneProjection, 0, len(leaves))
+	for _, leaf := range leaves {
+		alivePanes[leaf.ID] = struct{}{}
+		pp, ok := p.panesByID[leaf.ID]
+		if !ok {
+			pp = newPaneProjection(leaf.ID)
+			p.panesByID[leaf.ID] = pp
+		}
+		syncPaneProjection(pp, leaf, c)
+		paneList = append(paneList, pp)
+	}
+	maps.DeleteFunc(p.panesByID, func(id workspace.PaneID, _ *PaneProjection) bool {
+		_, ok := alivePanes[id]
+		return !ok
+	})
+	p.Panes.Set(paneList)
 	p.ActivePaneID.Set(ws.ActivePane)
 
-	var tabs []*TabItem
-	activeIdx := -1
-	activePath := ""
-	if pane != nil {
-		tabs = p.syncTabItems(pane.Tabs, c)
-		activeIdx = pane.Active
-		if active := pane.ActiveTab(); active != nil {
-			activePath = active.DocPath
-		}
-	} else {
-		clear(p.tabItems)
-	}
-	p.Tabs.Set(tabs)
-	p.ActiveTabIdx.Set(activeIdx)
-	p.ActiveDocPath.Set(activePath)
-	if activePath != "" {
-		p.SelectedPath.Set(activePath)
+	if sig := workspaceLayoutSig(ws); sig != p.lastWsLayoutSig {
+		p.lastWsLayoutSig = sig
+		p.WorkspaceRev.Set(p.WorkspaceRev.Peek() + 1)
 	}
 
-	for sid := range p.sourceModes {
-		if !c.HasSession(sid) {
-			delete(p.sourceModes, sid)
-		}
+	activePP := p.panesByID[ws.ActivePane]
+	if activePP == nil && len(paneList) > 0 {
+		activePP = paneList[0]
 	}
+	if activePP != nil {
+		activePath := activePP.DocPath.Peek()
+		p.ActiveDocPath.Set(activePath)
+		if activePath != "" {
+			p.SelectedPath.Set(activePath)
+		}
+	} else {
+		p.ActiveDocPath.Set("")
+	}
+}
+
+func syncPaneProjection(pp *PaneProjection, leaf *workspace.LeafPane, c *app.Controller) {
+	tabs := syncTabItemsInto(pp.tabItems, leaf.Tabs, c)
+	pp.Tabs.Set(tabs)
+	pp.ActiveIdx.Set(leaf.Active)
+
+	activePath := ""
+	var viewMode workspace.ViewMode
+	if active := leaf.ActiveTab(); active != nil {
+		activePath = active.DocPath
+		viewMode = active.ViewMode
+	}
+	pp.DocPath.Set(activePath)
 
 	sess := c.Session(activePath)
 	if sess != nil && sess.Buf != nil {
-		p.ActiveSessionID.Set(sess.ID)
-		p.ActiveDocReady.Set(true)
-		p.ActiveDocLocked.Set(sess.FileOpLocked)
-		p.ActiveDocLoadErr.Set("")
-		p.ActiveDocKind.Set(sess.Kind)
-		p.ActiveDocDirty.Set(sess.Dirty())
-		p.ActiveDocSaving.Set(sess.Saving)
-		p.ActiveConflict.Set(sess.Conflict)
-		p.ActiveSaveErr.Set(sess.SaveErr)
-		p.SourceMode.Set(sess.Kind == ext.DocKind("markdown") && p.sourceModes[sess.ID])
+		pp.SessionID.Set(sess.ID)
+		pp.DocReady.Set(true)
+		pp.DocLocked.Set(sess.FileOpLocked)
+		pp.DocLoadErr.Set("")
+		pp.DocKind.Set(sess.Kind)
+		pp.DocDirty.Set(sess.Dirty())
+		pp.DocSaving.Set(sess.Saving)
+		pp.Conflict.Set(sess.Conflict)
+		pp.SaveErr.Set(sess.SaveErr)
+		isMarkdown := sess.Kind == ext.DocKind("markdown")
+		pp.SourceMode.Set(isMarkdown && viewMode == workspace.ViewModeSource)
 
 		rev := sess.Buf.Revision()
-		if p.syncedBuf != sess.Buf || p.syncedRev != rev || p.syncedTxSeq != sess.LastTxSeq || p.EditorText.Peek() != sess.Buf.String() {
-			txt := sess.Buf.String()
-			p.syncedBuf = sess.Buf
-			p.syncedRev = rev
-			p.syncedTxSeq = sess.LastTxSeq
-			p.EditorText.Set(txt)
-			p.ActiveDocSyncSeq.Set(p.ActiveDocSyncSeq.Peek() + 1)
+		needSync := pp.syncedBuf != sess.Buf ||
+			pp.syncedRev != rev ||
+			pp.syncedTxSeq != sess.LastTxSeq ||
+			pp.syncedKind != sess.Kind ||
+			(!isMarkdown && pp.syncedPlainSeq != sess.PlainTextSyncSeq)
+		if needSync {
+			pp.syncedBuf = sess.Buf
+			pp.syncedRev = rev
+			pp.syncedTxSeq = sess.LastTxSeq
+			pp.syncedKind = sess.Kind
+			pp.syncedPlainSeq = sess.PlainTextSyncSeq
+			// Markdown 文档直接共享 *text.Buffer，不在主线程热路径分配整篇 String；
+			// 仅纯文本回退视图按需同步 EditorText（且通过 syncedKind / PlainTextSyncSeq 响应扩展名切换与锁定拒写）。
+			if !isMarkdown {
+				pp.EditorText.Set(sess.Buf.String())
+			} else if pp.EditorText.Peek() != "" {
+				pp.EditorText.Set("")
+			}
+			pp.DocSyncSeq.Set(pp.DocSyncSeq.Peek() + 1)
 		}
 	} else {
-		p.ActiveSessionID.Set(0)
-		p.ActiveDocReady.Set(false)
-		p.ActiveDocLocked.Set(false)
+		pp.SessionID.Set(0)
+		pp.DocReady.Set(false)
+		pp.DocLocked.Set(false)
 		if activePath != "" {
-			p.ActiveDocLoadErr.Set(c.LoadError(activePath))
+			pp.DocLoadErr.Set(c.LoadError(activePath))
 		} else {
-			p.ActiveDocLoadErr.Set("")
+			pp.DocLoadErr.Set("")
 		}
-		p.ActiveDocKind.Set(ext.DocKind("plaintext"))
-		p.ActiveDocDirty.Set(false)
-		p.ActiveDocSaving.Set(false)
-		p.ActiveConflict.Set(app.ConflictNone)
-		p.ActiveSaveErr.Set("")
-		p.SourceMode.Set(false)
-		if p.syncedBuf != nil || p.EditorText.Peek() != "" {
-			p.syncedBuf = nil
-			p.syncedRev = 0
-			p.syncedTxSeq = 0
-			p.EditorText.Set("")
-			p.ActiveDocSyncSeq.Set(p.ActiveDocSyncSeq.Peek() + 1)
+		pp.DocKind.Set(ext.DocKind("plaintext"))
+		pp.DocDirty.Set(false)
+		pp.DocSaving.Set(false)
+		pp.Conflict.Set(app.ConflictNone)
+		pp.SaveErr.Set("")
+		pp.SourceMode.Set(false)
+		if pp.syncedBuf != nil || pp.EditorText.Peek() != "" {
+			pp.syncedBuf = nil
+			pp.syncedRev = 0
+			pp.syncedTxSeq = 0
+			pp.syncedKind = ""
+			pp.syncedPlainSeq = 0
+			pp.EditorText.Set("")
+			pp.DocSyncSeq.Set(pp.DocSyncSeq.Peek() + 1)
 		}
 	}
 }
 
-func (p *Projection) syncTabItems(raw []workspace.Tab, c *app.Controller) []*TabItem {
+func workspaceLayoutSig(ws *workspace.Workspace) uint64 {
+	h := fnv.New64a()
+	var buf [8]byte
+	writeU32 := func(v uint32) {
+		buf[0] = byte(v)
+		buf[1] = byte(v >> 8)
+		buf[2] = byte(v >> 16)
+		buf[3] = byte(v >> 24)
+		_, _ = h.Write(buf[:4])
+	}
+	if ws == nil {
+		return 0
+	}
+	writeU32(uint32(ws.ActivePane))
+	var walk func(n workspace.PaneNode)
+	walk = func(n workspace.PaneNode) {
+		switch node := n.(type) {
+		case *workspace.LeafPane:
+			writeU32(1)
+			writeU32(uint32(node.ID))
+		case *workspace.SplitPane:
+			writeU32(2)
+			writeU32(uint32(node.ID))
+			writeU32(uint32(node.Axis))
+			writeU32(math.Float32bits(node.Share))
+			walk(node.First)
+			walk(node.Second)
+		}
+	}
+	walk(ws.Root)
+	return h.Sum64()
+}
+
+func syncTabItemsInto(cache map[workspace.TabID]*TabItem, raw []workspace.Tab, c *app.Controller) []*TabItem {
 	// 统计基础显示名出现次数，仅同名冲突时补最短父目录前缀（docs/ui.md §5.2）。
 	counts := make(map[string]int, len(raw))
 	titles := make([]string, len(raw))
@@ -392,7 +489,7 @@ func (p *Projection) syncTabItems(raw []workspace.Tab, c *app.Controller) []*Tab
 			conflict = s.Conflict
 		}
 
-		item, ok := p.tabItems[t.ID]
+		item, ok := cache[t.ID]
 		if !ok {
 			item = &TabItem{
 				ID:       t.ID,
@@ -402,7 +499,7 @@ func (p *Projection) syncTabItems(raw []workspace.Tab, c *app.Controller) []*Tab
 				Saving:   ui.NewSignal(saving),
 				Conflict: ui.NewSignal(conflict),
 			}
-			p.tabItems[t.ID] = item
+			cache[t.ID] = item
 		} else {
 			item.DocPath.Set(t.DocPath)
 			item.Title.Set(title)
@@ -412,7 +509,7 @@ func (p *Projection) syncTabItems(raw []workspace.Tab, c *app.Controller) []*Tab
 		}
 		items[i] = item
 	}
-	maps.DeleteFunc(p.tabItems, func(id workspace.TabID, _ *TabItem) bool {
+	maps.DeleteFunc(cache, func(id workspace.TabID, _ *TabItem) bool {
 		_, ok := alive[id]
 		return !ok
 	})

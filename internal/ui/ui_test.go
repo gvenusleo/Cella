@@ -10,6 +10,7 @@ import (
 
 	"cella/internal/app"
 	"cella/internal/core/config"
+	"cella/internal/core/workspace"
 	"cella/internal/ui"
 	"cella/internal/ui/theme"
 	myui "github.com/egoist/mygo/ui"
@@ -323,7 +324,7 @@ func TestShellSidebarTitleBarTabsPickerFilterAndConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctrl.Dispatch(app.SaveDocCmd{DocPath: "notes/alpha.md"})
-	host.drain(t, tt, func() bool { return proj.ActiveConflict.Peek() == app.ConflictModified })
+	host.drain(t, tt, func() bool { return proj.ActivePane().Conflict.Peek() == app.ConflictModified })
 
 	if !tt.HasText("磁盘文件已被外部修改") {
 		t.Fatalf("conflict banner text missing, texts=%q", tt.Texts())
@@ -331,8 +332,8 @@ func TestShellSidebarTitleBarTabsPickerFilterAndConflict(t *testing.T) {
 	if err := tt.Click("重新加载"); err != nil {
 		t.Fatalf("click reload on conflict banner failed: %v", err)
 	}
-	host.drain(t, tt, func() bool { return proj.ActiveConflict.Peek() == app.ConflictNone })
-	if got := proj.EditorText.Peek(); got != "外部同步的新正文" {
+	host.drain(t, tt, func() bool { return proj.ActivePane().Conflict.Peek() == app.ConflictNone })
+	if got := proj.ActivePane().EditorText.Peek(); got != "外部同步的新正文" {
 		t.Fatalf("reloaded editor text = %q, want 外部同步的新正文", got)
 	}
 
@@ -595,7 +596,7 @@ func TestShellExternalReloadTabReorderAndBinaryLoadFailure(t *testing.T) {
 		VaultGen: 1,
 		Changes:  []app.WatchChange{{Op: app.WatchWrite, Path: "notes/alpha.md"}},
 	})
-	host.drain(t, tt, func() bool { return proj.EditorText.Peek() == "External Updated" })
+	host.drain(t, tt, func() bool { return proj.ActivePane().EditorText.Peek() == "External Updated" })
 
 	if err := tt.Click("文档正文"); err != nil {
 		t.Fatalf("click editor failed: %v", err)
@@ -616,7 +617,7 @@ func TestShellExternalReloadTabReorderAndBinaryLoadFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctrl.Dispatch(app.SaveDocCmd{DocPath: "notes/alpha.md"})
-	host.drain(t, tt, func() bool { return proj.ActiveConflict.Peek() == app.ConflictModified })
+	host.drain(t, tt, func() bool { return proj.ActivePane().Conflict.Peek() == app.ConflictModified })
 
 	// 通过标签关闭按钮触发挂起关闭，验证 AlertDialog 按 Esc 后 pending 清零且不会复活。
 	if err := tt.Click("关闭 alpha"); err != nil {
@@ -639,7 +640,7 @@ func TestShellExternalReloadTabReorderAndBinaryLoadFailure(t *testing.T) {
 	}
 	// 恢复干净状态以继续后续断言。
 	ctrl.Dispatch(app.ResolveConflictCmd{DocPath: "notes/alpha.md", Action: app.ConflictReload})
-	host.drain(t, tt, func() bool { return proj.ActiveConflict.Peek() == app.ConflictNone })
+	host.drain(t, tt, func() bool { return proj.ActivePane().Conflict.Peek() == app.ConflictNone })
 
 	// 2. 标签双向拖动重排：把首标签 alpha 向右拖到 beta 与 gamma 之间应得到 [beta, alpha, gamma]。
 	alphaBox, ok := tt.Find("alpha")
@@ -655,7 +656,7 @@ func TestShellExternalReloadTabReorderAndBinaryLoadFailure(t *testing.T) {
 		myui.Point{X: gammaBox.X + 2, Y: gammaBox.Y + gammaBox.H/2},
 	)
 	tt.Frame()
-	gotTabs := tabDocPaths(proj.Tabs.Peek())
+	gotTabs := tabDocPaths(proj.ActivePane().Tabs.Peek())
 	wantMiddle := []string{"notes/beta.md", "notes/alpha.md", "notes/gamma.md"}
 	if !slices.Equal(gotTabs, wantMiddle) {
 		t.Fatalf("tabs after drag right to middle = %v, want %v", gotTabs, wantMiddle)
@@ -675,7 +676,7 @@ func TestShellExternalReloadTabReorderAndBinaryLoadFailure(t *testing.T) {
 		myui.Point{X: gammaBox.X + gammaBox.W - 2, Y: gammaBox.Y + gammaBox.H/2},
 	)
 	tt.Frame()
-	gotTabs = tabDocPaths(proj.Tabs.Peek())
+	gotTabs = tabDocPaths(proj.ActivePane().Tabs.Peek())
 	wantEnd := []string{"notes/alpha.md", "notes/gamma.md", "notes/beta.md"}
 	if !slices.Equal(gotTabs, wantEnd) {
 		t.Fatalf("tabs after drag right to end = %v, want %v", gotTabs, wantEnd)
@@ -683,12 +684,12 @@ func TestShellExternalReloadTabReorderAndBinaryLoadFailure(t *testing.T) {
 
 	// 3. 打开包含空字节的损坏/二进制文件时，不得残留上一篇正文，必须展示只读错误提示态。
 	ctrl.Dispatch(app.OpenDocCmd{DocPath: "notes/broken.md"})
-	host.drain(t, tt, func() bool { return proj.ActiveDocLoadErr.Peek() != "" })
-	if proj.ActiveDocReady.Peek() {
-		t.Fatal("expected ActiveDocReady=false on binary load error")
+	host.drain(t, tt, func() bool { return proj.ActivePane().DocLoadErr.Peek() != "" })
+	if proj.ActivePane().DocReady.Peek() {
+		t.Fatal("expected DocReady=false on binary load error")
 	}
-	if proj.EditorText.Peek() != "" {
-		t.Fatalf("expected stale EditorText cleared on load error, got %q", proj.EditorText.Peek())
+	if proj.ActivePane().EditorText.Peek() != "" {
+		t.Fatalf("expected stale EditorText cleared on load error, got %q", proj.ActivePane().EditorText.Peek())
 	}
 	if !tt.HasText("无法以文本方式打开此文件") {
 		t.Fatalf("expected load error placeholder, texts=%q", tt.Texts())
@@ -697,9 +698,9 @@ func TestShellExternalReloadTabReorderAndBinaryLoadFailure(t *testing.T) {
 	// 移至废纸篓关闭当前失败标签后，应自动切回并展示接替标签的正文。
 	ctrl.Dispatch(app.TrashDocCmd{DocPath: "notes/broken.md"})
 	host.drain(t, tt, func() bool {
-		return ctrl.ActiveDocPath() != "notes/broken.md" && proj.ActiveDocReady.Peek()
+		return ctrl.ActiveDocPath() != "notes/broken.md" && proj.ActivePane().DocReady.Peek()
 	})
-	if proj.EditorText.Peek() == "" {
+	if proj.ActivePane().EditorText.Peek() == "" {
 		t.Fatal("expected successor tab text to be loaded after trashing active tab")
 	}
 
@@ -839,5 +840,186 @@ func TestKubaiIconsStaticAndHoverMotion(t *testing.T) {
 	}
 	if ow := tt.OwnedWrites(); len(ow) > 0 {
 		t.Errorf("kubai icon owned writes: %v", ow)
+	}
+}
+
+func TestMultiPaneDragSplitAndNarrowDegrade(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"alpha.md": "Alpha body",
+		"beta.md":  "Beta body",
+		"gamma.md": "Gamma body",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	host := newTesterHost()
+	ctrl := app.NewController(host, app.Options{
+		RegistryPath:  filepath.Join(t.TempDir(), "vaults.json"),
+		AutoSaveDelay: time.Hour,
+	})
+	t.Cleanup(func() { ctrl.RequestQuit(true) })
+
+	proj := ui.NewProjection(ctrl, nil, ui.Actions{})
+	tt := myui.NewTester(ui.NewShell(proj), 1200, 720)
+	tt.SetReduceMotion(true)
+	tt.Frame()
+
+	ctrl.Dispatch(app.OpenVaultCmd{Dir: dir})
+	host.drain(t, tt, func() bool { return len(ctrl.Tree()) > 0 })
+	ctrl.Dispatch(app.OpenDocCmd{DocPath: "alpha.md"})
+	ctrl.Dispatch(app.OpenDocCmd{DocPath: "beta.md"})
+	host.drain(t, tt, func() bool {
+		return ctrl.Session("alpha.md") != nil && ctrl.Session("beta.md") != nil
+	})
+	tt.Frame()
+
+	// 1. 将标签 beta 拖向当前内容岛右侧 10% 边缘带，触发右向拆分并迁入新窗格。
+	betaBox, ok := tt.Find("beta")
+	if !ok {
+		t.Fatal("tab beta not found")
+	}
+	tt.Drag(
+		myui.Point{X: betaBox.X + betaBox.W/2, Y: betaBox.Y + betaBox.H/2},
+		myui.Point{X: 1170, Y: 360},
+	)
+	tt.Frame()
+	if len(ctrl.Workspace().Leaves()) != 2 {
+		t.Fatalf("expected 2 panes after dragging tab to right edge, got %d", len(ctrl.Workspace().Leaves()))
+	}
+
+	// 2. 拖动中缝分隔条越过最小宽度上限再往回拖，应立即响应无死区，再双击复位至 0.5。
+	divBox, ok := tt.Find("调整窗格分割比例")
+	if !ok {
+		t.Fatal("split divider not found")
+	}
+	tt.Drag(
+		myui.Point{X: divBox.X + divBox.W/2, Y: divBox.Y + divBox.H/2},
+		myui.Point{X: divBox.X + 400, Y: divBox.Y + divBox.H/2},
+	)
+	tt.Frame()
+	sp, ok := ctrl.Workspace().Root.(*workspace.SplitPane)
+	if !ok || sp.Share <= 0.52 {
+		t.Fatalf("expected split share increased after drag right, got %+v", sp)
+	}
+	clampedShare := sp.Share
+	divBox, _ = tt.Find("调整窗格分割比例")
+	tt.Drag(
+		myui.Point{X: divBox.X + divBox.W/2, Y: divBox.Y + divBox.H/2},
+		myui.Point{X: divBox.X - 30, Y: divBox.Y + divBox.H/2},
+	)
+	tt.Frame()
+	if sp.Share >= clampedShare-0.01 {
+		t.Fatalf("divider had dead zone when dragging back from clamped edge: before=%.3f after=%.3f", clampedShare, sp.Share)
+	}
+	divBox, _ = tt.Find("调整窗格分割比例")
+	divPt := myui.Point{X: divBox.X + divBox.W/2, Y: divBox.Y + divBox.H/2}
+	tt.PressButton(divPt, 0, 2)
+	tt.ReleaseButton(divPt, 0)
+	tt.Frame()
+	if sp.Share < 0.49 || sp.Share > 0.51 {
+		t.Fatalf("expected double-click on divider to reset share to 0.5, got %.3f", sp.Share)
+	}
+
+	// 2b. 点击非活动窗格中已激活的标签应切焦至该窗格；点击非活动窗格标签的关闭按钮不得抢走活动窗格焦点。
+	paneLeft := ctrl.Workspace().Leaves()[0].ID
+	paneRight := ctrl.Workspace().Leaves()[1].ID
+	ctrl.Dispatch(app.OpenDocCmd{PaneID: paneRight, DocPath: "gamma.md"})
+	host.drain(t, tt, func() bool { return ctrl.Session("gamma.md") != nil })
+	tt.Frame()
+	if ctrl.Workspace().ActivePane != paneRight {
+		ctrl.Dispatch(app.FocusPaneCmd{PaneID: paneRight})
+		tt.Frame()
+	}
+	alphaTabBox, ok := tt.Find("alpha")
+	if !ok {
+		t.Fatal("left pane active tab alpha not found")
+	}
+	tt.ClickAt(myui.Point{X: alphaTabBox.X + alphaTabBox.W/2, Y: alphaTabBox.Y + alphaTabBox.H/2})
+	tt.Frame()
+	if ctrl.Workspace().ActivePane != paneLeft {
+		t.Fatalf("clicking inactive pane's active tab did not focus left pane: active=%d want=%d", ctrl.Workspace().ActivePane, paneLeft)
+	}
+	if err := tt.Click("关闭 gamma"); err != nil {
+		t.Fatalf("click close gamma on inactive pane failed: %v", err)
+	}
+	tt.Frame()
+	if ctrl.Workspace().ActivePane != paneLeft {
+		t.Fatalf("closing clean tab in inactive pane stole ActivePane: got=%d want=%d", ctrl.Workspace().ActivePane, paneLeft)
+	}
+
+	// 3. 三窗格缩窄至单栏宽度以下：不破坏窗格树，点击 "+2 窗格" 胶囊必须轮询触达全部 3 个窗格而非两窗格往返。
+	ctrl.Dispatch(app.SplitPaneCmd{
+		AtPane:         paneRight,
+		Axis:           workspace.AxisHorizontal,
+		InitialDocPath: "gamma.md",
+		ContentW:       1000,
+		ContentH:       680,
+	})
+	tt.Frame()
+	if len(ctrl.Workspace().Leaves()) != 3 {
+		t.Fatalf("expected 3 panes before narrow cycle test, got %d", len(ctrl.Workspace().Leaves()))
+	}
+	tt.Resize(560, 600)
+	tt.Frame()
+	if len(ctrl.Workspace().Leaves()) != 3 {
+		t.Fatalf("expected 3-pane tree preserved during narrow degrade, got %d leaves", len(ctrl.Workspace().Leaves()))
+	}
+	seenPanes := map[workspace.PaneID]bool{ctrl.Workspace().ActivePane: true}
+	for range 2 {
+		if err := tt.Click("切换已暂隐窗格"); err != nil {
+			t.Fatalf("click hidden-pane pill failed: %v", err)
+		}
+		tt.Frame()
+		seenPanes[ctrl.Workspace().ActivePane] = true
+	}
+	if len(seenPanes) != 3 {
+		t.Fatalf("narrow hidden-pane switcher only reached %d/3 panes: %+v", len(seenPanes), seenPanes)
+	}
+
+	// 恢复宽窗并关闭第 3 窗格回到 2 窗格。
+	tt.Resize(1200, 720)
+	tt.Frame()
+	paneThird := ctrl.Workspace().Leaves()[2].ID
+	ctrl.Dispatch(app.ClosePaneCmd{PaneID: paneThird})
+	tt.Frame()
+	if _, found := tt.Find("切换已暂隐窗格"); found {
+		t.Fatal("expected hidden-pane pill dismissed after widening window")
+	}
+	if _, found := tt.Find("调整窗格分割比例"); !found {
+		t.Fatal("expected split divider restored after widening window")
+	}
+
+	// 4. 将右侧窗格唯一标签拖回左侧标签栏，自动迁入并折叠空窗格回单窗格。
+	alphaBox, ok := tt.Find("alpha")
+	if !ok {
+		t.Fatal("tab alpha not found")
+	}
+	betaBox, ok = tt.Find("beta")
+	if !ok {
+		t.Fatal("tab beta not found")
+	}
+	tt.Drag(
+		myui.Point{X: betaBox.X + betaBox.W/2, Y: betaBox.Y + betaBox.H/2},
+		myui.Point{X: alphaBox.X + alphaBox.W + 10, Y: alphaBox.Y + alphaBox.H/2},
+	)
+	tt.Frame()
+	if len(ctrl.Workspace().Leaves()) != 1 {
+		t.Fatalf("expected empty right pane collapsed after dragging its sole tab back, got %d panes", len(ctrl.Workspace().Leaves()))
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %v", se)
+	}
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Errorf("owned writes: %v", ow)
 	}
 }

@@ -7,6 +7,7 @@ import (
 
 	"cella/internal/app"
 	"cella/internal/core/config"
+	"cella/internal/core/workspace"
 	"cella/internal/ui/theme"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -112,7 +113,7 @@ func registerWindowShortcuts(proj *Projection) {
 	})
 	ui.Shortcut(ui.Cmd, ui.KeySlash, func() {
 		if proj.VaultOpen.Peek() && !proj.HasModalOverlay() {
-			proj.ToggleSourceMode()
+			proj.Ctrl.Dispatch(app.ToggleViewModeCmd{PaneID: proj.ActivePaneID.Peek()})
 		}
 	})
 	ui.Shortcut(ui.Cmd, ui.KeyComma, func() {
@@ -137,15 +138,41 @@ func registerWindowShortcuts(proj *Projection) {
 			proj.Ctrl.Dispatch(app.SaveDocCmd{})
 		}
 	})
+	ui.Shortcut(ui.Cmd, ui.KeyD, func() {
+		if proj.VaultOpen.Peek() && !proj.HasModalOverlay() {
+			cw, ch := proj.ContentAreaSize()
+			proj.Ctrl.Dispatch(app.SplitPaneCmd{
+				AtPane:   proj.ActivePaneID.Peek(),
+				Axis:     workspace.AxisHorizontal,
+				ContentW: cw,
+				ContentH: ch,
+			})
+		}
+	})
+	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyD, func() {
+		if proj.VaultOpen.Peek() && !proj.HasModalOverlay() {
+			cw, ch := proj.ContentAreaSize()
+			proj.Ctrl.Dispatch(app.SplitPaneCmd{
+				AtPane:   proj.ActivePaneID.Peek(),
+				Axis:     workspace.AxisVertical,
+				ContentW: cw,
+				ContentH: ch,
+			})
+		}
+	})
 	ui.Shortcut(ui.Cmd, ui.KeyW, func() {
 		if !proj.VaultOpen.Peek() {
 			return
 		}
-		tabs := proj.Tabs.Peek()
-		idx := proj.ActiveTabIdx.Peek()
+		ap := proj.ActivePane()
+		if ap == nil {
+			return
+		}
+		tabs := ap.Tabs.Peek()
+		idx := ap.ActiveIdx.Peek()
 		if idx >= 0 && idx < len(tabs) {
 			proj.Ctrl.Dispatch(app.CloseTabCmd{
-				PaneID: proj.ActivePaneID.Peek(),
+				PaneID: ap.ID,
 				TabID:  tabs[idx].ID,
 			})
 		}
@@ -169,7 +196,11 @@ func registerWindowShortcuts(proj *Projection) {
 			if !proj.VaultOpen.Peek() {
 				return
 			}
-			tabs := proj.Tabs.Peek()
+			ap := proj.ActivePane()
+			if ap == nil {
+				return
+			}
+			tabs := ap.Tabs.Peek()
 			if len(tabs) == 0 {
 				return
 			}
@@ -181,7 +212,7 @@ func registerWindowShortcuts(proj *Projection) {
 				return
 			}
 			proj.Ctrl.Dispatch(app.ActivateTabCmd{
-				PaneID: proj.ActivePaneID.Peek(),
+				PaneID: ap.ID,
 				TabID:  tabs[target].ID,
 			})
 		})
@@ -192,17 +223,21 @@ func cycleTab(proj *Projection, delta int) {
 	if !proj.VaultOpen.Peek() {
 		return
 	}
-	tabs := proj.Tabs.Peek()
+	ap := proj.ActivePane()
+	if ap == nil {
+		return
+	}
+	tabs := ap.Tabs.Peek()
 	if len(tabs) < 2 {
 		return
 	}
-	cur := proj.ActiveTabIdx.Peek()
+	cur := ap.ActiveIdx.Peek()
 	if cur < 0 {
 		cur = 0
 	}
 	next := (cur + delta + len(tabs)) % len(tabs)
 	proj.Ctrl.Dispatch(app.ActivateTabCmd{
-		PaneID: proj.ActivePaneID.Peek(),
+		PaneID: ap.ID,
 		TabID:  tabs[next].ID,
 	})
 }
@@ -395,7 +430,7 @@ func renderWorkspaceShell(
 					})
 			})
 
-			renderContentIsland(proj, titleBar, slotW)
+			renderWorkspacePanes(proj, winSize, titleBar, slotW)
 		})
 
 		// 6 DIP 隐形分隔热区（对齐 Winc）：悬停与拖动仅切水平缩放光标，不绘制竖线；

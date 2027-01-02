@@ -42,8 +42,11 @@ type cacheKey struct {
 // 滚动位置与 IME 组字状态；按 (PaneID, SessionID) 保活以便切换标签后无缝恢复。
 type editorSession struct {
 	vaultGen uint64
+	paneID   workspace.PaneID
 	sessID   app.SessionID
 	docPath  string
+	ctrl     *app.Controller
+	images   *imageStore
 
 	buf        *text.Buffer
 	lastBufRev uint64
@@ -137,13 +140,21 @@ type editorSession struct {
 	lastSource      bool
 	lastPreedit     string
 	lastFMCollapsed bool
+
+	// 异步图片加载完成触发重排时的视口顶块锚点，防止上方图片撑开导致正在阅读的段落跳动。
+	pendingImgAnchorValid    bool
+	pendingImgAnchorDocStart int
+	pendingImgAnchorScreenY  float32
 }
 
-func newEditorSession(vaultGen uint64, sess *app.DocSession, postFn func(func())) *editorSession {
+func newEditorSession(paneID workspace.PaneID, vaultGen uint64, ctrl *app.Controller, images *imageStore, sess *app.DocSession, postFn func(func())) *editorSession {
 	st := &editorSession{
 		vaultGen:      vaultGen,
+		paneID:        paneID,
 		sessID:        sess.ID,
 		docPath:       sess.DocPath,
+		ctrl:          ctrl,
+		images:        images,
 		engine:        markdown.NewEngine(),
 		cache:         make(map[cacheKey]*laidBlock),
 		tableScrollX:  make(map[int]float32),
@@ -158,12 +169,74 @@ func newEditorSession(vaultGen uint64, sess *app.DocSession, postFn func(func())
 	return st
 }
 
-// close 标记会话已关闭，使仍在途的大文档后台解析结果在回主线程时立即丢弃。
+// close 标记会话已关闭，使仍在途的大文档后台解析结果与图片通知在回主线程时立即丢弃。
 func (st *editorSession) close() {
 	st.closed = true
 	st.repaintFn = nil
 	st.parseInFlight = false
 	st.parseNeedNext = false
+	if st.images != nil {
+		st.images.detachSession(st)
+	}
+}
+
+// onImageAssetUpdated 在本地图片解码完成或失败状态变更时按需失效图片块缓存或仅触发重绘；
+// 当图片曾被 LRU 淘汰后以相同尺寸重新加载时（dimsChanged == false），仅重绘而不失效缓存。
+func (st *editorSession) onImageAssetUpdated(dimsChanged bool) {
+	if st.closed {
+		return
+	}
+	if dimsChanged {
+		st.assetGen++
+		if st.laidValid && !st.sourceMode && st.scrollY > 4 && len(st.laid) > 0 && !st.pendingImgAnchorValid {
+			for _, ent := range st.laid {
+				if ent.y+ent.block.height > st.scrollY {
+					st.pendingImgAnchorValid = true
+					st.pendingImgAnchorDocStart = ent.block.docStart
+					st.pendingImgAnchorScreenY = ent.y - st.scrollY
+					break
+				}
+			}
+		}
+		st.laidValid = false
+	}
+	if st.repaintFn != nil {
+		st.repaintFn()
+	}
+}
+
+// visibleImages 返回当前视口（含上下 200 DIP 预加载缓冲）内所有本地图片形状的去重状态快照。
+func (st *editorSession) visibleImages() []visibleImageRef {
+	if st.sourceMode || len(st.laid) == 0 {
+		return nil
+	}
+	first, last := st.visibleEntryRange(200)
+	var out []visibleImageRef
+	var seen map[string]int
+	for i := first; i < last; i++ {
+		for _, sh := range st.laid[i].block.shapes {
+			if sh.kind != shapeImageBox || sh.relPath == "" {
+				continue
+			}
+			if seen == nil {
+				seen = make(map[string]int, 4)
+			}
+			if idx, dup := seen[sh.relPath]; dup {
+				// 同一相对路径在当前视口出现多次时，若其中任意实例仍停留在较旧状态/代际，保留较旧者以触发刷新。
+				if sh.imgMetaGen < out[idx].metaGen || sh.imgState != out[idx].state {
+					out[idx] = visibleImageRef{relPath: sh.relPath, state: sh.imgState, metaGen: sh.imgMetaGen}
+				}
+				continue
+			}
+			seen[sh.relPath] = len(out)
+			out = append(out, visibleImageRef{
+				relPath: sh.relPath,
+				state:   sh.imgState,
+				metaGen: sh.imgMetaGen,
+			})
+		}
+	}
+	return out
 }
 
 // isParsePending 报告大文档后台解析是否尚未追上最新 Buffer 修订；
@@ -234,11 +307,11 @@ func (st *editorSession) applyAsyncParseResult(vaultGen uint64, sessID app.Sessi
 }
 
 // syncFromSession 将主线程 app.DocSession 的共享 Buffer 与最新事务同步到编辑器状态。
-func (st *editorSession) syncFromSession(sess *app.DocSession, vaultGen uint64) bool {
+// 返回（状态是否有变化, 是否包含当前窗格自身发起的事务），供视图在异步编辑回执后及时将光标滚入可视区。
+func (st *editorSession) syncFromSession(sess *app.DocSession, vaultGen uint64) (changed bool, localEdited bool) {
 	if sess == nil || sess.Buf == nil {
-		return false
+		return false, false
 	}
-	changed := false
 	if st.docPath != sess.DocPath {
 		st.docPath = sess.DocPath
 		st.resolveGen++
@@ -284,31 +357,60 @@ func (st *editorSession) syncFromSession(sess *app.DocSession, vaultGen uint64) 
 			st.doc = st.engine.Parse(snap)
 			st.linkDefs = st.doc.LinkDefs
 		}
-		return true
+		return true, false
 	}
 
 	if snap.Revision != st.lastBufRev || sess.LastTxSeq != st.lastTxSeq {
 		useAsync := (len(snap.Text) >= asyncParseThreshold || st.parseInFlight) && st.postFn != nil
-		if sess.LastTxSeq == st.lastTxSeq+1 && len(sess.LastTx.Changes) > 0 {
-			st.sel = clampSelection(sess.LastTx.AfterSel, st.buf)
-			if len(st.tableScrollX) > 0 {
-				remapped := make(map[int]float32, len(st.tableScrollX))
-				for k, v := range st.tableScrollX {
-					remapped[sess.LastTx.MapOffset(k, false)] = v
+		txs, contiguous := sess.TxsSince(st.lastTxSeq)
+		if contiguous && len(txs) > 0 {
+			for _, ent := range txs {
+				if len(ent.Tx.Changes) == 0 {
+					continue
 				}
-				st.tableScrollX = remapped
+				if ent.OriginPaneID == 0 || ent.OriginPaneID == st.paneID {
+					// 本窗格发起的编辑/撤销/重做直接采纳目标选区。
+					st.sel = ent.Tx.AfterSel
+					localEdited = true
+				} else {
+					// 同文档另一窗格连续编辑时先跨全部事务串联映射，循环结束再统一按最终 Buffer 钳制：
+					// 非空选区采用起点右偏、终点左偏，避免紧贴选区边界补齐竖线或插入前缀时把新增符号吞入选区。
+					if st.sel.Empty() {
+						st.sel = text.Caret(ent.Tx.MapOffset(st.sel.Head, false))
+					} else {
+						rev := st.sel.Reversed()
+						s0 := ent.Tx.MapOffset(st.sel.Min(), true)
+						s1 := ent.Tx.MapOffset(st.sel.Max(), false)
+						if s1 < s0 {
+							s1 = s0
+						}
+						if rev {
+							st.sel = text.Selection{Anchor: s1, Head: s0}
+						} else {
+							st.sel = text.Selection{Anchor: s0, Head: s1}
+						}
+					}
+				}
+				if len(st.tableScrollX) > 0 {
+					remapped := make(map[int]float32, len(st.tableScrollX))
+					for k, v := range st.tableScrollX {
+						remapped[ent.Tx.MapOffset(k, false)] = v
+					}
+					st.tableScrollX = remapped
+				}
+				if useAsync && st.doc != nil {
+					st.drift.Push(ent.Tx)
+				}
 			}
+			st.sel = clampSelection(st.sel, st.buf)
 			if useAsync {
-				if st.doc != nil {
-					st.drift.Push(sess.LastTx)
-				}
 				st.engine = nil
 			} else {
 				if st.engine == nil {
 					st.engine = markdown.NewEngine()
 				}
-				if st.doc != nil {
-					st.doc = st.engine.ApplyEdit(snap, sess.LastTx)
+				if len(txs) == 1 && st.doc != nil && len(txs[0].Tx.Changes) > 0 {
+					st.doc = st.engine.ApplyEdit(snap, txs[0].Tx)
 				} else {
 					st.doc = st.engine.Parse(snap)
 				}
@@ -339,7 +441,7 @@ func (st *editorSession) syncFromSession(sess *app.DocSession, vaultGen uint64) 
 		}
 		changed = true
 	}
-	return changed
+	return changed, localEdited
 }
 
 func (st *editorSession) tableScrollOffset(sc tableScroller) float32 {
@@ -613,11 +715,17 @@ func runeToByteIndex(s string, runeIdx int) int {
 }
 
 func clampF32(v, lo, hi float32) float32 {
-	if hi < lo {
+	if math.IsNaN(float64(lo)) || math.IsInf(float64(lo), 0) {
+		lo = 0
+	}
+	if math.IsNaN(float64(hi)) || math.IsInf(float64(hi), 0) || hi < lo {
 		return lo
 	}
-	if math.IsNaN(float64(v)) {
+	if math.IsNaN(float64(v)) || math.IsInf(float64(v), -1) {
 		return lo
+	}
+	if math.IsInf(float64(v), 1) {
+		return hi
 	}
 	return max(lo, min(v, hi))
 }

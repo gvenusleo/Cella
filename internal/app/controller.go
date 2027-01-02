@@ -24,7 +24,14 @@ const (
 	defaultAutoSaveDelay = 1200 * time.Millisecond
 	initialRetryBackoff  = 2 * time.Second
 	maxRetryBackoff      = 30 * time.Second
+	maxAssetReadWorkers  = 4
+	maxAssetChangeLog    = 64
 )
+
+type assetChangeEntry struct {
+	seq  uint64
+	path string
+}
 
 // Host 抽象平台服务（主线程调度、废纸篓、文件监听与关闭续行），使 internal/app 保持零 GUI 依赖。
 type Host interface {
@@ -84,6 +91,7 @@ type vaultScope struct {
 	cancel      context.CancelFunc
 	wg          *sync.WaitGroup // 追踪全部短时后台读写/扫描任务
 	watchWG     *sync.WaitGroup // 追踪常驻文件监听协程，仅在关闭 Vault 取消 ctx 后回收
+	assetSem    chan struct{}   // 限制后台附件并发读盘数量，防多图冷打开触发 EMFILE 句柄耗尽
 	stateSaving bool            // 单飞串行写 .cella/state.json，避免高频拖拽乱序覆写
 	stateDirty  bool
 	stateSeq    atomic.Uint64 // 单调序号，确保同步/异步写盘间绝不出现旧快照覆盖新状态
@@ -105,14 +113,16 @@ type Controller struct {
 	ws       *workspace.Workspace
 	extReg   *ext.Registry
 
-	scanSeq   uint64
-	tree      []*vault.Node
-	sessions  map[string]*DocSession
-	byID      map[SessionID]*DocSession
-	nextSess  SessionID
-	loading   map[string]bool
-	loadErrs  map[string]string
-	rootMoved bool
+	scanSeq        uint64
+	tree           []*vault.Node
+	assetChangeSeq uint64
+	assetChanges   []assetChangeEntry
+	sessions       map[string]*DocSession
+	byID           map[SessionID]*DocSession
+	nextSess       SessionID
+	loading        map[string]bool
+	loadErrs       map[string]string
+	rootMoved      bool
 
 	settingsOpen bool
 	settingsTab  string
@@ -268,14 +278,38 @@ func (c *Controller) Dispatch(cmd Command) {
 			c.saveVaultStateAsync()
 			c.notify()
 		}
+	case MoveTabToPaneCmd:
+		c.moveTabToPane(m)
+	case SplitPaneCmd:
+		c.splitPane(m)
+	case SplitMoveTabCmd:
+		c.splitMoveTab(m)
+	case FocusPaneCmd:
+		c.focusPane(m.PaneID)
+	case ClosePaneCmd:
+		c.closePane(m.PaneID)
+	case SetSplitShareCmd:
+		if c.ws.SetSplitShare(m.SplitID, m.Share) {
+			c.saveVaultStateAsync()
+			c.notify()
+		}
+	case ResetSplitShareCmd:
+		if c.ws.ResetSplitShare(m.SplitID) {
+			c.saveVaultStateAsync()
+			c.notify()
+		}
+	case ToggleViewModeCmd:
+		c.toggleViewMode(m.PaneID)
 	case EditDocTextCmd:
 		c.editDocText(m.DocPath, m.NewText)
 	case ApplyDocChangesCmd:
 		c.applyDocChanges(m)
+	case PasteImageCmd:
+		c.pasteImage(m)
 	case UndoDocCmd:
-		c.undoDoc(m.DocPath)
+		c.undoDoc(m.OriginPaneID, m.DocPath)
 	case RedoDocCmd:
-		c.redoDoc(m.DocPath)
+		c.redoDoc(m.OriginPaneID, m.DocPath)
 	case SetDocComposingCmd:
 		c.setDocComposing(m.DocPath, m.Composing)
 	case SaveDocCmd:
@@ -421,6 +455,9 @@ func (c *Controller) Apply(ev Event) {
 			return
 		}
 		c.setError(fmt.Sprintf("文件监听异常，外部修改可能无法自动刷新：%v", e.Err))
+
+	case ImagePastedEvent:
+		c.applyImagePasted(e)
 	}
 }
 
@@ -469,16 +506,66 @@ func (c *Controller) requestCloseOrQuit(kind PendingKind, sessionEnding bool) bo
 
 // ---- 只读视图查询（供 internal/ui 同步 Signal） ----
 
-func (c *Controller) VaultOpen() bool                    { return c.scope != nil }
-func (c *Controller) VaultGen() uint64                   { return c.vaultGen }
-func (c *Controller) VaultRoot() string                  { return c.vaultRoot() }
-func (c *Controller) VaultName() string                  { return c.vaultName() }
-func (c *Controller) RecentVaults() []string             { return slices.Clone(c.registry.Recent) }
-func (c *Controller) Config() config.VaultConfig         { return c.cfg }
-func (c *Controller) State() config.VaultState           { return c.state }
-func (c *Controller) Workspace() *workspace.Workspace    { return c.ws }
-func (c *Controller) ExtRegistry() *ext.Registry         { return c.extReg }
-func (c *Controller) Tree() []*vault.Node                { return c.tree }
+func (c *Controller) VaultOpen() bool                 { return c.scope != nil }
+func (c *Controller) VaultGen() uint64                { return c.vaultGen }
+func (c *Controller) VaultRoot() string               { return c.vaultRoot() }
+func (c *Controller) VaultName() string               { return c.vaultName() }
+func (c *Controller) RecentVaults() []string          { return slices.Clone(c.registry.Recent) }
+func (c *Controller) Config() config.VaultConfig      { return c.cfg }
+func (c *Controller) State() config.VaultState        { return c.state }
+func (c *Controller) Workspace() *workspace.Workspace { return c.ws }
+func (c *Controller) ExtRegistry() *ext.Registry      { return c.extReg }
+func (c *Controller) Tree() []*vault.Node             { return c.tree }
+func (c *Controller) TreeVersion() uint64             { return c.scanSeq }
+
+// AssetChangesSince 返回自 sinceSeq 以来发生过写入、重命名或删除的附件/文件路径集合，
+// 供视图层精确失效本地图片解码缓存（包括原本处于 imageReady 的原地覆写或已删文件）。
+func (c *Controller) AssetChangesSince(sinceSeq uint64) (nextSeq uint64, paths []string, fullReset bool) {
+	if sinceSeq == c.assetChangeSeq {
+		return c.assetChangeSeq, nil, false
+	}
+	if sinceSeq > c.assetChangeSeq || len(c.assetChanges) == 0 || sinceSeq+1 < c.assetChanges[0].seq {
+		return c.assetChangeSeq, nil, true
+	}
+	seen := make(map[string]struct{})
+	for _, ent := range c.assetChanges {
+		if ent.seq <= sinceSeq {
+			continue
+		}
+		if _, dup := seen[ent.path]; dup {
+			continue
+		}
+		seen[ent.path] = struct{}{}
+		paths = append(paths, ent.path)
+	}
+	return c.assetChangeSeq, paths, false
+}
+
+func (c *Controller) recordAssetChange(rawPaths ...string) bool {
+	recorded := false
+	for _, raw := range rawPaths {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		cleaned, err := vault.CleanDocPath(raw)
+		if err != nil {
+			continue
+		}
+		c.assetChangeSeq++
+		if len(c.assetChanges) >= maxAssetChangeLog {
+			drop := len(c.assetChanges) - maxAssetChangeLog + 1
+			copy(c.assetChanges, c.assetChanges[drop:])
+			clear(c.assetChanges[len(c.assetChanges)-drop:])
+			c.assetChanges = c.assetChanges[:len(c.assetChanges)-drop]
+		}
+		c.assetChanges = append(c.assetChanges, assetChangeEntry{
+			seq:  c.assetChangeSeq,
+			path: cleaned,
+		})
+		recorded = true
+	}
+	return recorded
+}
 func (c *Controller) SettingsOpen() bool                 { return c.settingsOpen }
 func (c *Controller) SettingsTab() string                { return c.settingsTab }
 func (c *Controller) LastError() string                  { return c.lastError }
@@ -570,12 +657,13 @@ func (c *Controller) openVaultImmediate(dir string) error {
 	c.vaultGen++
 	ctx, cancel := context.WithCancel(context.Background())
 	c.scope = &vaultScope{
-		gen:     c.vaultGen,
-		v:       v,
-		ctx:     ctx,
-		cancel:  cancel,
-		wg:      &sync.WaitGroup{},
-		watchWG: &sync.WaitGroup{},
+		gen:      c.vaultGen,
+		v:        v,
+		ctx:      ctx,
+		cancel:   cancel,
+		wg:       &sync.WaitGroup{},
+		watchWG:  &sync.WaitGroup{},
+		assetSem: make(chan struct{}, maxAssetReadWorkers),
 	}
 	c.cfg = cfg
 	c.state = st
@@ -583,6 +671,9 @@ func (c *Controller) openVaultImmediate(dir string) error {
 	c.lastError = ""
 	c.pending = nil
 	c.tree = nil
+	c.assetChangeSeq = 0
+	clear(c.assetChanges)
+	c.assetChanges = nil
 	c.sessions = make(map[string]*DocSession)
 	c.byID = make(map[SessionID]*DocSession)
 	c.loading = make(map[string]bool)
@@ -838,6 +929,7 @@ func (c *Controller) applyDocLoaded(e DocLoadedEvent) {
 		}
 		stampCopy := e.Stamp
 		s.Buf = text.NewBuffer(e.Text)
+		s.ReloadGen++
 		s.History = text.NewHistory()
 		s.SavedRev = s.Buf.Revision()
 		s.Stamp = &stampCopy
@@ -847,8 +939,7 @@ func (c *Controller) applyDocLoaded(e DocLoadedEvent) {
 		s.SaveErr = ""
 		s.RetryBackoff = 0
 		s.Composing = false
-		s.LastTx = text.Transaction{}
-		s.LastTxSeq = 0
+		s.clearTxLog()
 		s.stopAutoSave()
 		c.notify()
 		return
@@ -865,23 +956,25 @@ func (c *Controller) applyDocLoaded(e DocLoadedEvent) {
 		kind = f.DocKind()
 	}
 	sess := &DocSession{
-		ID:       c.nextSess,
-		DocPath:  e.DocPath,
-		Kind:     kind,
-		Buf:      buf,
-		History:  text.NewHistory(),
-		SavedRev: buf.Revision(),
-		Stamp:    &stampCopy,
+		ID:        c.nextSess,
+		DocPath:   e.DocPath,
+		Kind:      kind,
+		Buf:       buf,
+		History:   text.NewHistory(),
+		SavedRev:  buf.Revision(),
+		Stamp:     &stampCopy,
+		ReloadGen: 1,
 	}
 	c.sessions[e.DocPath] = sess
 	c.byID[sess.ID] = sess
 	c.notify()
 }
 
-func (c *Controller) finishDocMutation(s *DocSession, tx text.Transaction, recordTx bool) {
+func (c *Controller) finishDocMutation(s *DocSession, origin workspace.PaneID, tx text.Transaction, recordTx bool) {
 	if recordTx {
-		s.LastTx = tx
-		s.LastTxSeq++
+		s.recordTx(origin, tx)
+	} else {
+		s.clearTxLog()
 	}
 	if c.cfg.Editor.AutoSave && !s.Saving && s.Conflict == ConflictNone && !s.Composing {
 		c.scheduleAutoSave(s, c.opts.AutoSaveDelay)
@@ -895,7 +988,8 @@ func (c *Controller) editDocText(docPath, newText string) {
 		return
 	}
 	if s.FileOpLocked {
-		// 文件系统操作在途期间拒绝编辑并通知投影回刷真实缓冲，避免界面与磁盘分叉。
+		// 文件系统操作在途期间拒绝编辑并递增同步序号，驱动纯文本投影回刷真实缓冲而不必在热路径调用 Buffer.String()。
+		s.PlainTextSyncSeq++
 		c.notify()
 		return
 	}
@@ -921,7 +1015,7 @@ func (c *Controller) editDocText(docPath, newText string) {
 	if s.History != nil && (s.History.CanUndo() || s.History.CanRedo()) {
 		s.History = text.NewHistory()
 	}
-	c.finishDocMutation(s, tx, false)
+	c.finishDocMutation(s, 0, tx, false)
 }
 
 func (c *Controller) applyDocChanges(cmd ApplyDocChangesCmd) {
@@ -946,10 +1040,10 @@ func (c *Controller) applyDocChanges(cmd ApplyDocChangesCmd) {
 	} else {
 		s.History.Push(tx)
 	}
-	c.finishDocMutation(s, tx, true)
+	c.finishDocMutation(s, cmd.OriginPaneID, tx, true)
 }
 
-func (c *Controller) undoDoc(docPath string) {
+func (c *Controller) undoDoc(origin workspace.PaneID, docPath string) {
 	if docPath == "" {
 		docPath = c.ActiveDocPath()
 	}
@@ -961,10 +1055,10 @@ func (c *Controller) undoDoc(docPath string) {
 	if !ok {
 		return
 	}
-	c.finishDocMutation(s, tx, true)
+	c.finishDocMutation(s, origin, tx, true)
 }
 
-func (c *Controller) redoDoc(docPath string) {
+func (c *Controller) redoDoc(origin workspace.PaneID, docPath string) {
 	if docPath == "" {
 		docPath = c.ActiveDocPath()
 	}
@@ -976,7 +1070,7 @@ func (c *Controller) redoDoc(docPath string) {
 	if !ok {
 		return
 	}
-	c.finishDocMutation(s, tx, true)
+	c.finishDocMutation(s, origin, tx, true)
 }
 
 func (c *Controller) setDocComposing(docPath string, composing bool) {
@@ -1092,6 +1186,7 @@ func (c *Controller) requestRenameOrMove(oldPath, newPath string) {
 		return
 	}
 	if conflictPath, ok := c.targetSessionConflict(oldClean, newClean); ok {
+		c.reconcilePrefix(oldClean, false)
 		c.setError(fmt.Sprintf("无法重命名：目标路径与已打开文档 %s 冲突，请先处理或关闭该文档", conflictPath))
 		return
 	}
@@ -1122,6 +1217,7 @@ func (c *Controller) executeRenameOrMove(oldClean, newClean string) {
 		return
 	}
 	if conflictPath, ok := c.targetSessionConflict(oldClean, newClean); ok {
+		c.reconcilePrefix(oldClean, false)
 		c.setError(fmt.Sprintf("无法重命名：目标路径与已打开文档 %s 冲突，请先处理或关闭该文档", conflictPath))
 		return
 	}
@@ -1237,28 +1333,46 @@ func (c *Controller) applyFileOpResult(e FileOpResultEvent) {
 			c.setError("知识库目录已被外部移动或替换，操作已中止")
 			return
 		}
+		if e.Op == FileOpRenameMove || e.Op == FileOpTrash {
+			c.reconcilePrefix(e.OldPath, false)
+		}
 		c.setError(fmt.Sprintf("文件操作失败：%v", e.Err))
 		return
 	}
 	switch e.Op {
 	case FileOpCreateDoc:
 		delete(c.loadErrs, e.NewPath)
+		c.recordAssetChange(e.NewPath)
 		c.triggerScan()
 		c.openDoc(0, e.NewPath)
 	case FileOpCreateFolder:
 		c.triggerScan()
 	case FileOpRenameMove:
+		c.recordAssetChange(e.OldPath, e.NewPath)
 		c.remapSessionPaths(e.OldPath, e.NewPath)
 		c.ws.RenameDocPath(e.OldPath, e.NewPath)
+		// 目录或文件移动成功落盘后，监听事件可能以新路径或目录级事件提前到达而未命中旧路径会话，
+		// 统一对本次迁移后的已打开会话补做一次异步磁盘核验（无真实改写时由 SHA256 静默抑制）。
+		c.reconcilePrefix(e.NewPath, true)
 		c.saveVaultStateAsync()
 		c.triggerScan()
 		c.notify()
 	case FileOpTrash:
+		c.recordAssetChange(e.OldPath)
 		c.closeSessionsWithPrefix(e.OldPath)
 		c.toast("已移至废纸篓")
 		c.saveVaultStateAsync()
 		c.triggerScan()
 		c.notify()
+	}
+}
+
+func (c *Controller) reconcilePrefix(prefix string, force bool) {
+	for _, s := range c.sessions {
+		if pathMatchesPrefix(s.DocPath, prefix) && (force || s.watchDirty) && !s.Saving && !s.Composing && !s.FileOpLocked {
+			s.watchDirty = false
+			c.checkSessionAgainstDisk(s)
+		}
 	}
 }
 
@@ -1321,8 +1435,7 @@ func (c *Controller) remapSessionPaths(oldPath, newPath string) {
 			s.Kind = newKind
 			// 文档扩展类型变化时清空不兼容的撤销历史，避免切回原编辑器后按旧字节偏移撤销破坏正文。
 			s.History = text.NewHistory()
-			s.LastTx = text.Transaction{}
-			s.LastTxSeq = 0
+			s.clearTxLog()
 		}
 	}
 	prefix := oldPath + "/"
@@ -1366,8 +1479,10 @@ func (c *Controller) closeSessionsWithPrefix(target string) {
 			delete(c.loadErrs, k)
 		}
 	}
-	if active := c.ActiveDocPath(); active != "" {
-		c.ensureSessionLoaded(c.ws.ActivePane, active)
+	for _, leaf := range c.ws.Leaves() {
+		if tab := leaf.ActiveTab(); tab != nil {
+			c.ensureSessionLoaded(leaf.ID, tab.DocPath)
+		}
 	}
 }
 

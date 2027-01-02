@@ -261,6 +261,7 @@ func layoutQuoteBlock(env *layoutEnv, blk markdown.Block, x, width float32, dept
 		frags     []laidFragment
 		tasks     []taskHitArea
 		scrollers []tableScroller
+		tableBar  *laidTableBar
 		curY      float32
 	)
 	if blk.Alert != markdown.AlertNone {
@@ -304,7 +305,7 @@ func layoutQuoteBlock(env *layoutEnv, blk markdown.Block, x, width float32, dept
 				}
 				curY += gap
 			}
-			appendSubBlock(&shapes, &frags, &tasks, &scrollers, child, curY)
+			appendSubBlock(&shapes, &frags, &tasks, &scrollers, &tableBar, child, curY)
 			curY += child.height
 			prevBot = min(12, child.botGap)
 		}
@@ -324,6 +325,7 @@ func layoutQuoteBlock(env *layoutEnv, blk markdown.Block, x, width float32, dept
 		frags:     frags,
 		tasks:     tasks,
 		scrollers: scrollers,
+		tableBar:  tableBar,
 		docStart:  blk.Start,
 		docEnd:    blk.End,
 	}
@@ -347,6 +349,7 @@ func layoutListBlock(env *layoutEnv, blk markdown.Block, x, width float32, depth
 		frags     []laidFragment
 		tasks     []taskHitArea
 		scrollers []tableScroller
+		tableBar  *laidTableBar
 		curY      float32
 	)
 
@@ -376,7 +379,7 @@ func layoutListBlock(env *layoutEnv, blk markdown.Block, x, width float32, depth
 				if bIdx > 0 {
 					curY += listItemGap
 				}
-				appendSubBlock(&shapes, &frags, &tasks, &scrollers, child, curY)
+				appendSubBlock(&shapes, &frags, &tasks, &scrollers, &tableBar, child, curY)
 				curY += child.height
 			}
 			if len(item.Blocks) == 0 {
@@ -393,7 +396,7 @@ func layoutListBlock(env *layoutEnv, blk markdown.Block, x, width float32, depth
 				gap := max(listItemGap, child.topGap)
 				curY += gap
 			}
-			appendSubBlock(&shapes, &frags, &tasks, &scrollers, child, curY)
+			appendSubBlock(&shapes, &frags, &tasks, &scrollers, &tableBar, child, curY)
 			curY += child.height
 		}
 		if len(item.Blocks) == 0 {
@@ -483,6 +486,7 @@ func layoutListBlock(env *layoutEnv, blk markdown.Block, x, width float32, depth
 		frags:     frags,
 		tasks:     tasks,
 		scrollers: scrollers,
+		tableBar:  tableBar,
 		docStart:  blk.Start,
 		docEnd:    blk.End,
 	}
@@ -498,6 +502,7 @@ func layoutDetailsBlock(env *layoutEnv, blk markdown.Block, x, width float32, de
 		frags     []laidFragment
 		tasks     []taskHitArea
 		scrollers []tableScroller
+		tableBar  *laidTableBar
 		curY      float32 = 10
 	)
 	innerX := x + 14
@@ -529,7 +534,7 @@ func layoutDetailsBlock(env *layoutEnv, blk markdown.Block, x, width float32, de
 
 	for _, ch := range blk.Children {
 		child := layoutTopBlock(env, ch, innerX, innerW, depth+1, textColor)
-		appendSubBlock(&shapes, &frags, &tasks, &scrollers, child, curY)
+		appendSubBlock(&shapes, &frags, &tasks, &scrollers, &tableBar, child, curY)
 		curY += child.height + 6
 	}
 	totalH := curY + 6
@@ -543,6 +548,7 @@ func layoutDetailsBlock(env *layoutEnv, blk markdown.Block, x, width float32, de
 		frags:     frags,
 		tasks:     tasks,
 		scrollers: scrollers,
+		tableBar:  tableBar,
 		docStart:  blk.Start,
 		docEnd:    blk.End,
 	}
@@ -557,6 +563,7 @@ func layoutFootnoteBlock(env *layoutEnv, blk markdown.Block, x, width float32, d
 		frags     []laidFragment
 		tasks     []taskHitArea
 		scrollers []tableScroller
+		tableBar  *laidTableBar
 		curY      float32
 	)
 	shapes = append(shapes, laidShape{
@@ -570,7 +577,7 @@ func layoutFootnoteBlock(env *layoutEnv, blk markdown.Block, x, width float32, d
 		if idx > 0 {
 			curY += 4
 		}
-		appendSubBlock(&shapes, &frags, &tasks, &scrollers, child, curY)
+		appendSubBlock(&shapes, &frags, &tasks, &scrollers, &tableBar, child, curY)
 		curY += child.height
 	}
 	return &laidBlock{
@@ -581,6 +588,7 @@ func layoutFootnoteBlock(env *layoutEnv, blk markdown.Block, x, width float32, d
 		frags:     frags,
 		tasks:     tasks,
 		scrollers: scrollers,
+		tableBar:  tableBar,
 		docStart:  blk.Start,
 		docEnd:    blk.End,
 	}
@@ -632,7 +640,7 @@ func layoutBlankLineBlock(env *layoutEnv, blk markdown.Block, x, width float32, 
 	}
 }
 
-func appendSubBlock(shapes *[]laidShape, frags *[]laidFragment, tasks *[]taskHitArea, scrollers *[]tableScroller, child *laidBlock, dy float32) {
+func appendSubBlock(shapes *[]laidShape, frags *[]laidFragment, tasks *[]taskHitArea, scrollers *[]tableScroller, tableBar **laidTableBar, child *laidBlock, dy float32) {
 	shapeBase := len(*shapes)
 	fragBase := len(*frags)
 	for _, sh := range child.shapes {
@@ -657,5 +665,10 @@ func appendSubBlock(shapes *[]laidShape, frags *[]laidFragment, tasks *[]taskHit
 		sc.fragStart += fragBase
 		sc.fragEnd += fragBase
 		*scrollers = append(*scrollers, sc)
+	}
+	if child.tableBar != nil {
+		tb := *child.tableBar
+		tb.rect.Y += dy
+		*tableBar = &tb
 	}
 }

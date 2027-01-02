@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"cella/internal/app"
+	"cella/internal/core/workspace"
 	"cella/internal/ext/markdown"
 	mdview "cella/internal/ext/markdown/view"
 	"cella/internal/ui"
@@ -357,11 +358,15 @@ func main() {
 								return
 							}
 							runMainMenuAction(win, func() {
-								tabs := proj.Tabs.Peek()
-								idx := proj.ActiveTabIdx.Peek()
+								ap := proj.ActivePane()
+								if ap == nil {
+									return
+								}
+								tabs := ap.Tabs.Peek()
+								idx := ap.ActiveIdx.Peek()
 								if idx >= 0 && idx < len(tabs) {
 									ctrl.Dispatch(app.CloseTabCmd{
-										PaneID: proj.ActivePaneID.Peek(),
+										PaneID: ap.ID,
 										TabID:  tabs[idx].ID,
 									})
 								}
@@ -388,10 +393,50 @@ func main() {
 						Accelerator: "CmdOrCtrl+/",
 						Click: func(_ *mygo.MenuItem, win *mygo.Window) {
 							runMainMenuAction(win, func() {
-								proj.ToggleSourceMode()
+								ctrl.Dispatch(app.ToggleViewModeCmd{PaneID: proj.ActivePaneID.Peek()})
 							})
 						},
 					},
+					mygo.Separator(),
+					{
+						Label:       "向右拆分窗格",
+						Accelerator: "CmdOrCtrl+D",
+						Click: func(_ *mygo.MenuItem, win *mygo.Window) {
+							runMainMenuAction(win, func() {
+								cw, ch := proj.ContentAreaSize()
+								ctrl.Dispatch(app.SplitPaneCmd{
+									AtPane:   proj.ActivePaneID.Peek(),
+									Axis:     workspace.AxisHorizontal,
+									ContentW: cw,
+									ContentH: ch,
+								})
+							})
+						},
+					},
+					{
+						Label:       "向下拆分窗格",
+						Accelerator: "CmdOrCtrl+Shift+D",
+						Click: func(_ *mygo.MenuItem, win *mygo.Window) {
+							runMainMenuAction(win, func() {
+								cw, ch := proj.ContentAreaSize()
+								ctrl.Dispatch(app.SplitPaneCmd{
+									AtPane:   proj.ActivePaneID.Peek(),
+									Axis:     workspace.AxisVertical,
+									ContentW: cw,
+									ContentH: ch,
+								})
+							})
+						},
+					},
+					{
+						Label: "关闭当前窗格",
+						Click: func(_ *mygo.MenuItem, win *mygo.Window) {
+							runMainMenuAction(win, func() {
+								ctrl.Dispatch(app.ClosePaneCmd{PaneID: proj.ActivePaneID.Peek()})
+							})
+						},
+					},
+					mygo.Separator(),
 					{
 						Label:       "快速打开…",
 						Accelerator: "CmdOrCtrl+P",
